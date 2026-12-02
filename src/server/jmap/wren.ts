@@ -5,7 +5,7 @@
  * "canUnsubscribe" and "unsubscribed" properties are in email.ts, and
  * EmailSubmission's "privateLinkDays" in submission.ts.
  */
-import { all, get, insert, now, run } from '../db/index.js';
+import { all, get, insert, IN_LIST, listParam, now, run } from '../db/index.js';
 import { isEmail, normalizeEmail } from '../lib/addr.js';
 import { sha256 } from '../lib/crypto.js';
 import { HttpError } from '../lib/http.js';
@@ -252,8 +252,13 @@ method('Thread/act', CAP.wren, (args, ctx) => {
     default:
       throw new MethodError('invalidArguments', 'type is mute, unmute, category, followUp, cancelFollowUp or merge');
   }
-  // Unknown or malformed ids are ignored, as in the web's list.
-  const threads = ids.map((i) => parseThreadId(resolveId(ctx, i))).filter((t): t is NonNullable<typeof t> => !!t).map((t) => t.id);
+  // Unknown or malformed ids are ignored, as in the web's list. A thread id names one thread for good, so an old
+  // id whose row number was reused by a newer thread (another created time) is unknown too.
+  const parsed = ids.map((i) => parseThreadId(resolveId(ctx, i))).filter((t): t is NonNullable<typeof t> => !!t);
+  const rows = parsed.length
+    ? all<{ id: number; created_at: number }>(`SELECT id, created_at FROM threads WHERE user_id = ? AND id IN ${IN_LIST}`, [ctx.user.id, listParam(parsed.map((t) => t.id))])
+    : [];
+  const threads = rows.filter((r) => parsed.some((t) => t.id === r.id && t.createdAt === r.created_at)).map((r) => r.id);
   return { accountId: ctx.accountId, changed: threads.length ? applyThreadAction(ctx.user.id, threads, action) : 0 };
 });
 
