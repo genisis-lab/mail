@@ -14,7 +14,7 @@ import { ImapError } from '../mail/imap-client.js';
 import { HttpError } from '../lib/http.js';
 import { parcelNote, parcelRowsOnce } from '../mail/parcel.js';
 import { readPublicKey } from '../lib/pgp.js';
-import { lookupKeys } from '../services/pgp.js';
+import { deleteKey, keySchema, lookupKeys, pgpKeyDto, publishKey, removeBackup, saveBackup, saveKey, unpublishKey } from '../services/pgp.js';
 import { userAddresses } from '../services/users.js';
 
 export const meRoutes = new Hono<AppEnv>();
@@ -408,9 +408,7 @@ meRoutes.get('/export/:id/download', (c) => {
 // check their signature) finds the keys a person saved, and the key published by whoever owns that
 // address on this server.
 
-const MAX_SAVED_KEYS = 500;
-const keySchema = z.object({ armored: z.string().min(1).max(100_000) });
-const keyDto = (r: any) => ({ id: r.id, fingerprint: r.fingerprint, name: r.name, emails: JSON.parse(r.emails) as string[], armored: r.armored, createdAt: r.created_at });
+const keyDto = pgpKeyDto;
 
 meRoutes.get('/pgp', (c) => {
   const rows = all<any>('SELECT * FROM pgp_keys WHERE user_id = ? ORDER BY name COLLATE NOCASE, id', [c.get('user').id]);
@@ -427,75 +425,36 @@ meRoutes.get('/pgp/backup', (c) => {
 });
 
 meRoutes.put('/pgp/backup', async (c) => {
-  const user = c.get('user');
   const { armored } = await body(c, keySchema);
-  const { readPrivateKeys } = await import('openpgp');
-  const keys = await readPrivateKeys({ armoredKeys: armored }).catch(() => { throw badRequest('Invalid PGP private key'); });
-  if (keys.length !== 1 || keys[0].isDecrypted()) throw badRequest('Back up exactly one passphrase-protected private key. Unencrypted private keys are not accepted.');
-  const key = readPublicKey(keys[0].toPublic().armor());
-  if (!key.emails.some((e) => userAddresses(user.id).includes(e) || e === user.email.toLowerCase())) throw badRequest(`This key isn’t for ${user.email}`, 'pgp_not_yours');
-  const existing = get<{ fingerprint: string }>('SELECT fingerprint FROM pgp_backups WHERE user_id = ?', [user.id]);
-  if (existing && existing.fingerprint !== key.fingerprint) throw conflict('A different key is backed up. Download it before removing its backup and saving another key.');
-  run(`INSERT INTO pgp_backups (user_id, fingerprint, armored, updated_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(user_id) DO UPDATE SET armored = excluded.armored, updated_at = excluded.updated_at`, [user.id, key.fingerprint, keys[0].armor(), now()]);
-  audit(user.id, 'account.pgp_backup_saved', key.fingerprint, undefined, clientIp(c));
+  await saveBackup(c.get('user'), armored, clientIp(c));
   c.header('Cache-Control', 'private, no-store');
   return c.json({ ok: true });
 });
 
 meRoutes.delete('/pgp/backup', (c) => {
-  run('DELETE FROM pgp_backups WHERE user_id = ?', [c.get('user').id]);
-  audit(c.get('user').id, 'account.pgp_backup_removed', undefined, undefined, clientIp(c));
+  removeBackup(c.get('user').id, clientIp(c));
   return c.json({ ok: true });
 });
 
 /** Publish your own public key to everyone on this server (replacing the one published before). */
 meRoutes.put('/pgp/published', async (c) => {
-  const user = c.get('user');
   const { armored } = await body(c, keySchema);
-  const key = readPublicKey(armored);
-  const mine = new Set([user.email.toLowerCase(), ...userAddresses(user.id)]);
-  if (!key.emails.some((e) => mine.has(e))) throw badRequest(`This key isn’t for ${user.email}`, 'pgp_not_yours');
-  const id = tx(() => {
-    run('DELETE FROM pgp_keys WHERE user_id = ? AND own = 1', [user.id]);
-    return insert('INSERT INTO pgp_keys (user_id, own, fingerprint, name, emails, armored, created_at) VALUES (?, 1, ?, ?, ?, ?, ?)', [
-      user.id,
-      key.fingerprint,
-      key.name,
-      JSON.stringify(key.emails),
-      key.armored,
-      now(),
-    ]);
-  });
-  audit(user.id, 'account.pgp_published', key.fingerprint, undefined, clientIp(c));
-  return c.json({ published: keyDto(get('SELECT * FROM pgp_keys WHERE id = ?', [id])) });
+  return c.json({ published: publishKey(c.get('user'), armored, clientIp(c)) });
 });
 
 meRoutes.delete('/pgp/published', (c) => {
-  const user = c.get('user');
-  if (run('DELETE FROM pgp_keys WHERE user_id = ? AND own = 1', [user.id]).changes) audit(user.id, 'account.pgp_unpublished', undefined, undefined, clientIp(c));
+  unpublishKey(c.get('user').id, clientIp(c));
   return c.json({ ok: true });
 });
 
 /** Save someone's public key. Saving one again replaces it (a newer copy can carry new subkeys or expiry). */
 meRoutes.post('/pgp/keys', async (c) => {
-  const user = c.get('user');
   const { armored } = await body(c, keySchema);
-  const key = readPublicKey(armored);
-  const exists = get('SELECT 1 FROM pgp_keys WHERE user_id = ? AND own = 0 AND fingerprint = ?', [user.id, key.fingerprint]);
-  if (!exists && (get<{ c: number }>('SELECT COUNT(*) AS c FROM pgp_keys WHERE user_id = ? AND own = 0', [user.id])?.c ?? 0) >= MAX_SAVED_KEYS) {
-    throw badRequest(`You can keep up to ${MAX_SAVED_KEYS} keys`);
-  }
-  run(
-    `INSERT INTO pgp_keys (user_id, own, fingerprint, name, emails, armored, created_at) VALUES (?, 0, ?, ?, ?, ?, ?)
-       ON CONFLICT (user_id, own, fingerprint) DO UPDATE SET name = excluded.name, emails = excluded.emails, armored = excluded.armored`,
-    [user.id, key.fingerprint, key.name, JSON.stringify(key.emails), key.armored, now()],
-  );
-  return c.json({ key: keyDto(get('SELECT * FROM pgp_keys WHERE user_id = ? AND own = 0 AND fingerprint = ?', [user.id, key.fingerprint])), updated: !!exists });
+  return c.json(saveKey(c.get('user').id, armored));
 });
 
 meRoutes.delete('/pgp/keys/:id', (c) => {
-  if (!run('DELETE FROM pgp_keys WHERE id = ? AND user_id = ? AND own = 0', [intParam(c, 'id'), c.get('user').id]).changes) throw notFound();
+  if (!deleteKey(c.get('user').id, intParam(c, 'id'))) throw notFound();
   return c.json({ ok: true });
 });
 

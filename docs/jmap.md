@@ -180,6 +180,37 @@ template like `downloadUrl`: `<server>/jmap/avatar/{accountId}/{address}`.
   web's saved replies: `{ id, name, html, updated }`, with the same limits (200 replies, a
   name of up to 80 characters, html up to 100,000). `/set` creates, updates `name` and `html`,
   and destroys; `ifInState` works as usual (`overQuota` past 200).
+- **Calendar.** `CalendarEvent/query` with `{ after, before }` (UTC dates, up to 100 days
+  apart, as the web's month view) answers `{ ids }` in time order. `CalendarEvent/get` and
+  `/set` (your own account only) give `{ id, title, start, end, allDay, location, notes,
+  recurring, canEdit, invite }`. Your own events have ids like `"12"`: `/set` creates, updates
+  and destroys them with the web's checks (a title, an end after the start, all-day events from
+  midnight to midnight UTC). Invitations in your mail show up too, with ids like `"i345"`, and
+  `canEdit: false`. `invite` is `{ emailId, threadId, answer, cancelled, canReply, organizer,
+  attendees }`; `answer` is `accepted`, `tentative`, `declined` or `null`. Changing or
+  destroying one is `forbidden`: answer it with `Invite/reply`. `/get` with `ids: null` lists
+  your own events only; ask for invitations by query. Only repeating invitations' first
+  occurrence shows, as on the web.
+- **Filters.** `Filter/get` and `Filter/set` (your own account only) are the web's filters: `{ id,
+  name, enabled, criteria, actions, canEdit }`. `criteria` has `from`, `to`, `subject`,
+  `hasWords`, `doesNotHave`, `hasAttachment`; `actions` has `skipInbox`, `markRead`, `star`,
+  `important`, `labelId` (a mailbox id), `trash`, `neverSpam`, `alwaysSpam`. Updates can patch
+  inside them (`"actions/star": true`). Same checks as the web: at least one condition, a
+  known label. A filter that forwards mail shows with `canEdit: false` and `forwardTo`. Making or
+  changing one that forwards, or changing or destroying an existing one, is `forbidden`
+  ("Filters that forward mail are changed on Wren on the web").
+- **Blocked senders.** `BlockedSender/get` and `/set` (your own account only): `{ id, pattern,
+  createdAt }`. `/set` creates (a pattern of 2 to 254 characters, lowercased; blocking one twice
+  keeps the first) and destroys. It doesn't update.
+- **PGP keys.** The app does the cryptography; the server only keeps keys. `PgpKey/get` and
+  `/set` are other people's public keys: `{ id, fingerprint, name, emails, armored, createdAt }`.
+  Create with `{ armored }` (saving a key again replaces it, and `updated: true` says so;
+  `overQuota` past 500); destroy by id. Private keys are refused. `PgpBackup/set { armored }`
+  keeps the passphrase-protected private key backup (`null` removes it) and answers `{ backup:
+  { fingerprint, updatedAt } | null }`; an unprotected key, a key that isn't for you, or a
+  different key than the one backed up is refused. `PgpPublished/get` lists your published
+  public key (id `singleton`, same properties as above), and `PgpPublished/set { armored }`
+  publishes it (`null` withdraws it) and answers `{ published }`.
 - **Vacation.** With this capability, VacationResponse has `contactsOnly` (true or false: the
   web's "Only reply to my contacts"). A `textBody` is stored as given, and an `htmlBody` as its
   text, since the web's form is plain text.

@@ -33,6 +33,9 @@ import './submission.js';
 import './extras.js';
 import './contacts.js';
 import './wren.js';
+import './wren-calendar.js';
+import './wren-filters.js';
+import './wren-pgp.js';
 
 type JmapEnv = { Variables: { user: UserRow; keyId: number } };
 
@@ -80,7 +83,7 @@ const maxUploadBytes = () => getSettings()['limits.maxAttachmentMb'] * 1024 * 10
 /** What Wren's extension offers an app, so it can hide what an older or self-hosted server lacks. "images" needs the picture proxy; the last three are settings of the person's own. */
 function features(personal: boolean): string[] {
   const list = ['images', 'avatars', 'categories', 'labelColors', 'threadActions', 'safety', 'codes', 'privateLinks', 'nudges', 'report', 'sendNow', 'retry'];
-  if (personal) list.push('savedReplies', 'settings', 'vacationContactsOnly');
+  if (personal) list.push('savedReplies', 'settings', 'vacationContactsOnly', 'calendar', 'filters', 'blocked', 'pgpKeys');
   return proxyOn() ? list : list.filter((f) => f !== 'images');
 }
 
