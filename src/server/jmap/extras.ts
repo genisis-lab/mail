@@ -1,6 +1,5 @@
 /** Quota/* (RFC 9425) and VacationResponse/* (RFC 8621 section 8). */
 import { sha256 } from '../lib/crypto.js';
-import { textToHtml } from '../mail/compose.js';
 import { htmlToText } from '../mail/parse.js';
 import { getPrefs, getUser, quotaBytes, savePrefs } from '../services/users.js';
 import { MethodError, SetError } from './errors.js';
@@ -65,6 +64,7 @@ function vacation(userId: number) {
     subject: v.subject || null,
     textBody: v.message ? (html ? htmlToText(html) : v.message) : null,
     htmlBody: html,
+    contactsOnly: !!v.contactsOnly,
   };
 }
 
@@ -72,7 +72,9 @@ const vacationState = (userId: number) => sha256(JSON.stringify(vacation(userId)
 
 method('VacationResponse/get', CAP.vacation, (args, ctx) => {
   const wanted = getIds(args, ctx, true);
-  const props = getProperties(args, ['isEnabled', 'fromDate', 'toDate', 'subject', 'textBody', 'htmlBody']);
+  // contactsOnly is Wren's own, so only for apps that ask for its capability.
+  const known = ['isEnabled', 'fromDate', 'toDate', 'subject', 'textBody', 'htmlBody'];
+  const props = getProperties(args, ctx.using.has(CAP.wren) ? [...known, 'contactsOnly'] : known, ctx.using.has(CAP.wren) ? [...known, 'contactsOnly'] : known);
   const found = !wanted || wanted.includes('singleton');
   return {
     accountId: ctx.accountId,
@@ -105,12 +107,14 @@ method('VacationResponse/set', CAP.vacation, (args, ctx) => {
         if (k === 'isEnabled' && typeof val === 'boolean') v.enabled = val;
         else if (k === 'subject' && (typeof val === 'string' || val === null)) v.subject = (val ?? '').slice(0, 200);
         else if (k === 'htmlBody' && (typeof val === 'string' || val === null)) {
-          if (val) v.message = val.slice(0, 20_000);
+          // The web's form is plain text, so keep the text of it.
+          if (val) v.message = htmlToText(val.slice(0, 20_000));
           else if (!('textBody' in patch)) v.message = '';
         } else if (k === 'textBody' && (typeof val === 'string' || val === null)) {
           // HTML wins when both are given.
-          if (!patch.htmlBody) v.message = val ? textToHtml(val.slice(0, 20_000)) : '';
-        } else if ((k === 'fromDate' || k === 'toDate') && date(val) !== undefined) {
+          if (!patch.htmlBody) v.message = val ? val.slice(0, 20_000) : '';
+        } else if (k === 'contactsOnly' && ctx.using.has(CAP.wren) && typeof val === 'boolean') v.contactsOnly = val;
+        else if ((k === 'fromDate' || k === 'toDate') && date(val) !== undefined) {
           if (k === 'fromDate') v.startAt = date(val)!;
           else v.endAt = date(val)!;
         } else throw new SetError('invalidProperties', `Can't set ${k}`, { properties: [k] });
