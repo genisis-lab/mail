@@ -104,7 +104,13 @@ but not send from, so an app can hide Reply there instead of finding out when se
 and `unsubscribe: true` says this server has the unsubscribe additions below (asking an older
 one for their properties is an error). Your own account's value also has `preferences: true`
 (the Preferences object below) and `adminRole`: `"owner"`, `"admin"` or `"helpdesk"` when you
-may unlock the admin panel from the app (see below), else `null`.
+may unlock the admin panel from the app (see below), else `null`. Every account's value
+also has `features`, a list of what this server offers an app, so it can hide the rest on an
+older server: `images` (only when the picture proxy is on; self-hosted Wren has none),
+`avatars`, `categories`, `labelColors`, `threadActions`, `safety`, `codes`, `privateLinks`,
+`nudges`, `report`, `sendNow` and `retry`, and in your own account `savedReplies`,
+`settings` and `vacationContactsOnly`. The session's own Wren value has `avatarUrl`, a
+template like `downloadUrl`: `<server>/jmap/avatar/{accountId}/{address}`.
 
 - **Calendar invitations.** Email/get's `invite` property is the invitation in an email,
   or `null`: `method`, `summary`, `start` and `end` (UTCDate), `allDay`, `location`,
@@ -116,6 +122,26 @@ may unlock the admin panel from the app (see below), else `null`.
   `MailingList/unsubscribe` with `{ emailId }` does what the web's Unsubscribe button does and
   returns `{ method, sender }`: `"one-click"` (Wren asked the list), `"email"` (Wren sent the
   list's unsubscribe email) or `"link"`, with a `url` for the app to open in a browser.
+- **Message details.** Email/get has these read-only properties (all `null`, `false` or
+  absent when there's nothing): `images` (the remote pictures in the HTML, as `{ url: address }`
+  where each address is the absolute `/api/img/...` URL that loads it through Wren's picture
+  proxy; `null` when the proxy is off), `category` (`"primary"`, `"updates"` or
+  `"promotions"`, the inbox tab), `muted` and `followUpAt` (the conversation's mute and "remind
+  me if no reply" time), `nudged` (a sent message brought back because nobody replied), `code`
+  (the one-time code in incoming mail), `spoofWarning` (claims to be from this server but
+  failed every check), `authResults` (`spf`, `dkim`, `dmarc` and reasons), `spamScore`,
+  `deliveredTo`, `sentBy` (`{ name, email }`, the teammate who sent it from a shared mailbox)
+  and `privateLink` (`{ days, expiresAt }`). Email/changes lists an email when its tab,
+  nudge, mute, follow-up or private link changes.
+- **Tabs and nudges in queries.** Email/query takes `category` (`"primary"`, `"updates"` or
+  `"promotions"`) and `nudged` (`true` or `false`) as filter conditions. Other values are
+  `unsupportedFilter`; each counts as one of the filter's 90 parameters.
+- **Label colours.** Mailbox has `color` (`#rrggbb` for a label, `null` for a built-in
+  mailbox). Mailbox/set create and update take it; a bad value is `invalidProperties` and
+  changing a built-in mailbox's is `forbidden`. A colour change shows in Mailbox/changes.
+- **Pictures of people.** `GET /jmap/avatar/{accountId}/{address}` with the app password
+  answers as the web's `/api/avatars/:address` does (your own settings, rate limit and cache
+  headers): the picture, or 404 when there is none.
 - **Private links.** `privateLinkDays: 1 | 7 | 30` on an EmailSubmission you create sends
   the message as a private link that stops working after that many days, like the web's
   compose option.
@@ -171,7 +197,7 @@ the same app password:
 
 Each unlock and failed attempt shows in the person's sign-in activity and the audit log.
 
-**Not yet:** inbox tabs are web-only. Mailboxes don't nest, and `queryChanges` isn't
+**Not yet:** Mailboxes don't nest, and `queryChanges` isn't
 supported, so apps re-run their queries.
 
 ## Limits and safety

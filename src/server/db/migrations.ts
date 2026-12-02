@@ -924,6 +924,26 @@ export const migrations: string[] = [
   );
   CREATE INDEX idx_admin_unlocks_user ON admin_unlocks(user_id);
   `,
+  // 34: mail apps hear about what Wren's extra Email properties show (inbox tab, nudged, mute and
+  //     follow-up on the thread, a private link) and a label's colour. jmap_touch is bumped to make an
+  //     email change when something outside its own row does; each message gets its own change row.
+  `
+  ALTER TABLE messages ADD COLUMN jmap_touch INTEGER NOT NULL DEFAULT 0;
+  DROP TRIGGER IF EXISTS jmap_message_update;
+  ${jmapMessageUpdate(true)}
+  CREATE TRIGGER jmap_thread_touch AFTER UPDATE OF muted, follow_up_at ON threads
+    WHEN OLD.muted IS NOT NEW.muted OR OLD.follow_up_at IS NOT NEW.follow_up_at BEGIN
+    UPDATE messages SET jmap_touch = jmap_touch + 1 WHERE thread_id = NEW.id;
+  END;
+  CREATE TRIGGER jmap_private_link_add AFTER INSERT ON private_links BEGIN
+    UPDATE messages SET jmap_touch = jmap_touch + 1 WHERE id = NEW.message_id;
+  END;
+  CREATE TRIGGER jmap_private_link_remove AFTER DELETE ON private_links BEGIN
+    UPDATE messages SET jmap_touch = jmap_touch + 1 WHERE id = OLD.message_id;
+  END;
+  DROP TRIGGER IF EXISTS jmap_mailbox_update;
+  ${jmapMailboxUpdate()}
+  `,
 ];
 
 /** SQL for one change-log entry: bump the mailbox's counter, then record the change at the new value. */
@@ -949,13 +969,25 @@ function jmapLive(u: string) {
   return `EXISTS (SELECT 1 FROM users WHERE id = ${u})`;
 }
 
-/** An email changes for mail apps when its folder, flags, keywords or snooze (including its time) do. */
-function jmapMessageUpdate(): string {
+/** A mailbox (label) changes for mail apps when its name, position or colour does. */
+function jmapMailboxUpdate(): string {
   return `
-  CREATE TRIGGER jmap_message_update AFTER UPDATE OF folder, is_read, is_starred, is_important, snoozed_until, keywords ON messages
+  CREATE TRIGGER jmap_mailbox_update AFTER UPDATE OF name, position, color ON labels
+    WHEN (OLD.name IS NOT NEW.name OR OLD.position IS NOT NEW.position OR OLD.color IS NOT NEW.color) AND ${jmapLive('NEW.user_id')} BEGIN
+    ${jmapChange('NEW.user_id', 'Mailbox', `'L' || NEW.id || 'C' || NEW.created_at`, 'u')}
+  END;`;
+}
+
+/** An email changes for mail apps when its folder, flags, keywords, snooze, tab or nudge (or a touch from its thread) do. */
+function jmapMessageUpdate(touch = false): string {
+  // Migration 34 added category, nudged_at and jmap_touch to what counts; before it, the trigger must not name jmap_touch.
+  const cols = touch ? ', category, nudged_at, jmap_touch' : '';
+  const extra = touch ? `\n          OR OLD.category IS NOT NEW.category OR OLD.nudged_at IS NOT NEW.nudged_at OR OLD.jmap_touch IS NOT NEW.jmap_touch` : '';
+  return `
+  CREATE TRIGGER jmap_message_update AFTER UPDATE OF folder, is_read, is_starred, is_important, snoozed_until, keywords${cols} ON messages
     WHEN (OLD.folder IS NOT NEW.folder OR OLD.is_read IS NOT NEW.is_read OR OLD.is_starred IS NOT NEW.is_starred
           OR OLD.is_important IS NOT NEW.is_important OR OLD.snoozed_until IS NOT NEW.snoozed_until
-          OR OLD.keywords IS NOT NEW.keywords)
+          OR OLD.keywords IS NOT NEW.keywords${extra})
      AND OLD.thread_id = NEW.thread_id AND OLD.jmap_rev = NEW.jmap_rev AND ${jmapLive('NEW.user_id')} BEGIN
     ${jmapChange('NEW.user_id', 'Email', jmapEmailId('NEW'), 'u', jmapThreadOf('NEW'))}
   END;`;
@@ -991,10 +1023,7 @@ function jmapTriggers(): string {
   CREATE TRIGGER jmap_mailbox_insert AFTER INSERT ON labels WHEN ${live('NEW.user_id')} BEGIN
     ${jmapChange('NEW.user_id', 'Mailbox', mailboxId('NEW'), 'c')}
   END;
-  CREATE TRIGGER jmap_mailbox_update AFTER UPDATE OF name, position ON labels
-    WHEN (OLD.name IS NOT NEW.name OR OLD.position IS NOT NEW.position) AND ${live('NEW.user_id')} BEGIN
-    ${jmapChange('NEW.user_id', 'Mailbox', mailboxId('NEW'), 'u')}
-  END;
+  ${jmapMailboxUpdate()}
   CREATE TRIGGER jmap_mailbox_delete AFTER DELETE ON labels WHEN ${live('OLD.user_id')} BEGIN
     ${jmapChange('OLD.user_id', 'Mailbox', mailboxId('OLD'), 'd')}
   END;
