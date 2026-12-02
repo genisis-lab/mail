@@ -2,9 +2,8 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { all, get, insert, now, run, tx } from '../db/index.js';
-import { badRequest, conflict, forbidden, notFound } from '../lib/http.js';
-import { domainOf, normalizeEmail } from '../lib/addr.js';
-import { getSettings } from '../settings.js';
+import { badRequest, conflict, notFound } from '../lib/http.js';
+
 import { audit } from '../services/audit.js';
 import { accountPath, body, browserSessions, clientIp, intParam, rateLimit, type AppEnv } from '../http/context.js';
 import { pruneDevice, pushToUsers, removeSubscription, saveSubscription, validEndpoint, vapidPublicKey } from '../services/push.js';
@@ -15,6 +14,8 @@ import { HttpError } from '../lib/http.js';
 import { parcelNote, parcelRowsOnce } from '../mail/parcel.js';
 import { readPublicKey } from '../lib/pgp.js';
 import { lookupKeys } from '../services/pgp.js';
+import { aliasCreatePolicy, aliasPatchSchema, aliasPolicy, aliasSchema, deleteAlias, listAliases, makeAlias, makeThrowaway, throwawayPolicy, throwawaySchema, updateAlias } from '../services/aliases.js';
+import { createSearch, deleteSearch, listSearches, searchPatchSchema, searchSchema, updateSearch } from '../services/saved-searches.js';
 import { userAddresses } from '../services/users.js';
 
 export const meRoutes = new Hono<AppEnv>();
@@ -48,178 +49,59 @@ meRoutes.delete('/saved-replies/:id', (c) => {
 
 // ── Saved searches ──────────────────────────────────────────────────────────
 
-const searchSchema = z.object({ name: z.string().trim().min(1).max(60), query: z.string().trim().min(1).max(500) });
-const searchDto = (r: any) => ({ id: r.id, name: r.name, query: r.query, position: r.position });
-
-meRoutes.get('/saved-searches', (c) =>
-  c.json({ searches: all<any>('SELECT * FROM saved_searches WHERE user_id = ? ORDER BY position, id', [c.get('user').id]).map(searchDto) }),
-);
+meRoutes.get('/saved-searches', (c) => c.json({ searches: listSearches(c.get('user').id) }));
 
 meRoutes.post('/saved-searches', async (c) => {
   const user = c.get('user');
   const input = await body(c, searchSchema);
-  const count = get<{ c: number; p: number | null }>('SELECT COUNT(*) AS c, MAX(position) AS p FROM saved_searches WHERE user_id = ?', [user.id]);
-  if ((count?.c ?? 0) >= 50) throw badRequest('You can keep up to 50 saved searches');
-  if (get('SELECT 1 FROM saved_searches WHERE user_id = ? AND query = ?', [user.id, input.query])) throw conflict('This search is already saved');
-  const id = insert('INSERT INTO saved_searches (user_id, name, query, position, created_at) VALUES (?, ?, ?, ?, ?)', [user.id, input.name, input.query, (count?.p ?? -1) + 1, now()]);
-  return c.json({ search: searchDto(get('SELECT * FROM saved_searches WHERE id = ?', [id])) });
+  return c.json({ search: createSearch(user.id, input) });
 });
 
 meRoutes.put('/saved-searches/:id', async (c) => {
-  const input = await body(c, searchSchema.partial().extend({ position: z.number().int().min(0).max(1000).optional() }));
-  const id = intParam(c, 'id');
-  const row = get<any>('SELECT * FROM saved_searches WHERE id = ? AND user_id = ?', [id, c.get('user').id]);
-  if (!row) throw notFound();
-  run('UPDATE saved_searches SET name = ?, query = ?, position = ? WHERE id = ?', [input.name ?? row.name, input.query ?? row.query, input.position ?? row.position, id]);
-  return c.json({ search: searchDto(get('SELECT * FROM saved_searches WHERE id = ?', [id])) });
+  const input = await body(c, searchPatchSchema);
+  return c.json({ search: updateSearch(c.get('user').id, intParam(c, 'id'), input) });
 });
 
 meRoutes.delete('/saved-searches/:id', (c) => {
-  if (!run('DELETE FROM saved_searches WHERE id = ? AND user_id = ?', [intParam(c, 'id'), c.get('user').id]).changes) throw notFound();
+  deleteSearch(c.get('user').id, intParam(c, 'id'));
   return c.json({ ok: true });
 });
 
 // ── Self-service aliases ────────────────────────────────────────────────────
 
-const RESERVED = /^(postmaster|abuse|admin|administrator|root|hostmaster|webmaster|mailer-daemon|noreply|no-reply|security|support|billing|info|hello|sales|team)$/i;
-
-function aliasPolicy(userId: number) {
-  const s = getSettings();
-  const user = get<{ email: string; role: string }>('SELECT email, role FROM users WHERE id = ?', [userId])!;
-  const domain = domainOf(user.email);
-  const count = (throwaway: number) =>
-    get<{ c: number }>(`SELECT COUNT(*) AS c FROM addresses WHERE user_id = ? AND kind = 'alias' AND created_by = ? AND throwaway = ?`, [userId, userId, throwaway])?.c ?? 0;
-  const admin = user.role === 'owner' || user.role === 'admin';
-  return {
-    enabled: s['aliases.selfService'],
-    limit: s['aliases.maxPerUser'],
-    used: count(0),
-    domain,
-    throwaway: { enabled: admin || s['aliases.throwaway'], limit: admin ? 500 : s['aliases.maxThrowaway'], used: count(1) },
-  };
-}
-
 meRoutes.get('/aliases', (c) => {
   const user = c.get('user');
-  const aliases = all<any>(
-    `SELECT id, address, name, kind, enabled, throwaway, description, created_by, created_at FROM addresses
-      WHERE user_id = ? AND kind IN ('mailbox', 'alias') ORDER BY kind = 'alias', throwaway, address`,
-    [user.id],
-  );
-  // How much mail each address has received (for spotting a leaked sign-up address).
-  const stats = new Map(
-    all<{ a: string; n: number; last: number }>(
-      `SELECT lower(delivered_to) AS a, COUNT(*) AS n, MAX(date) AS last FROM messages WHERE user_id = ? AND direction = 'in' AND delivered_to IS NOT NULL GROUP BY lower(delivered_to)`,
-      [user.id],
-    ).map((r) => [r.a, r]),
-  );
-  return c.json({
-    policy: aliasPolicy(user.id),
-    aliases: aliases.map((a) => ({
-      id: a.id,
-      address: a.address,
-      name: a.name,
-      kind: a.kind,
-      own: a.created_by === user.id,
-      enabled: !!a.enabled,
-      throwaway: !!a.throwaway,
-      description: a.description,
-      createdAt: a.created_at,
-      received: stats.get(a.address.toLowerCase())?.n ?? 0,
-      lastReceivedAt: stats.get(a.address.toLowerCase())?.last ?? null,
-    })),
-  });
+  return c.json({ policy: aliasPolicy(user.id), aliases: listAliases(user.id) });
 });
-
-/** Four easy-to-read random characters. */
-function shortCode() {
-  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
-  return [...crypto.getRandomValues(new Uint8Array(4))].map((b) => chars[b % chars.length]).join('');
-}
-
-function aliasDomain(domain: string) {
-  const d = get<{ id: number }>('SELECT id FROM domains WHERE name = ? AND enabled = 1', [domain]);
-  if (!d) throw badRequest('Your domain is not available');
-  return d.id;
-}
-
-const taken = (address: string) => !!get('SELECT 1 FROM addresses WHERE address = ?', [address]) || !!get('SELECT 1 FROM users WHERE email = ?', [address]);
 
 meRoutes.post('/aliases', async (c) => {
   const user = c.get('user');
-  const policy = aliasPolicy(user.id);
-  if (!policy.enabled) throw forbidden('Your administrator manages aliases');
-  if (policy.used >= policy.limit) throw badRequest(`You can create up to ${policy.limit} aliases`);
-  const input = await body(c, z.object({ localPart: z.string().trim().min(1).max(64), name: z.string().trim().max(100).default('') }));
-  const local = input.localPart.toLowerCase();
-  if (!/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(local) || local.includes('..')) throw badRequest('Use letters, numbers, dots, dashes and underscores');
-  if (RESERVED.test(local)) throw conflict('That address is reserved');
-  const address = normalizeEmail(`${local}@${policy.domain}`);
-  if (taken(address)) throw conflict('That address is already taken');
-  const id = insert(`INSERT INTO addresses (address, domain_id, kind, user_id, name, can_send, created_by, created_at) VALUES (?, ?, 'alias', ?, ?, 1, ?, ?)`, [
-    address,
-    aliasDomain(policy.domain),
-    user.id,
-    input.name || user.name,
-    user.id,
-    now(),
-  ]);
-  audit(user.id, 'account.alias_created', address, undefined, clientIp(c));
-  return c.json({ alias: { id, address, name: input.name || user.name, own: true } });
+  const policy = aliasCreatePolicy(user.id);
+  const input = await body(c, aliasSchema);
+  return c.json({ alias: makeAlias(user, input, policy, clientIp(c)) });
 });
 
-/**
- * A throwaway address for signing up somewhere: "shop.k3x9@domain". If it
- * starts getting spam, turn it off; the sender gets a bounce and nothing else
- * changes.
- */
+/** A throwaway address for signing up somewhere: "shop.k3x9@domain". */
 meRoutes.post('/aliases/throwaway', async (c) => {
   const user = c.get('user');
-  const policy = aliasPolicy(user.id);
-  if (!policy.throwaway.enabled) throw forbidden('Your administrator hasn’t turned on throwaway addresses');
-  if (policy.throwaway.used >= policy.throwaway.limit) throw badRequest(`You can have up to ${policy.throwaway.limit} throwaway addresses. Delete some you no longer use.`);
-  const input = await body(c, z.object({ label: z.string().trim().max(40).default(''), description: z.string().trim().max(200).default('') }));
-  const label =
-    input.label
-      .toLowerCase()
-      .normalize('NFKD')
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 24) || 'signup';
-  const domainId = aliasDomain(policy.domain);
-  let address = '';
-  for (let i = 0; i < 10 && !address; i++) {
-    const candidate = normalizeEmail(`${label}.${shortCode()}@${policy.domain}`);
-    if (!taken(candidate)) address = candidate;
-  }
-  if (!address) throw conflict('Couldn’t find a free address; try another label');
-  const id = insert(
-    `INSERT INTO addresses (address, domain_id, kind, user_id, name, can_send, description, throwaway, created_by, created_at) VALUES (?, ?, 'alias', ?, ?, 1, ?, 1, ?, ?)`,
-    [address, domainId, user.id, user.name, input.description || input.label, user.id, now()],
-  );
-  audit(user.id, 'account.alias_created', address, { throwaway: true }, clientIp(c));
-  return c.json({ alias: { id, address, name: user.name, own: true, throwaway: true, enabled: true } });
+  const policy = throwawayPolicy(user.id);
+  const input = await body(c, throwawaySchema);
+  return c.json({ alias: makeThrowaway(user, input, policy, clientIp(c)) });
 });
 
 /** Turn one of your aliases off (mail to it bounces) or on, or change its note. */
 meRoutes.put('/aliases/:id', async (c) => {
   const user = c.get('user');
   const id = intParam(c, 'id');
-  const a = get<{ address: string }>(`SELECT address FROM addresses WHERE id = ? AND user_id = ? AND kind = 'alias'`, [id, user.id]);
-  if (!a) throw notFound('Alias not found');
-  const input = await body(c, z.object({ enabled: z.boolean().optional(), description: z.string().trim().max(200).optional() }));
-  if (input.enabled !== undefined) run('UPDATE addresses SET enabled = ? WHERE id = ?', [input.enabled ? 1 : 0, id]);
-  if (input.description !== undefined) run('UPDATE addresses SET description = ? WHERE id = ?', [input.description, id]);
-  if (input.enabled !== undefined) audit(user.id, input.enabled ? 'account.alias_enabled' : 'account.alias_disabled', a.address, undefined, clientIp(c));
+  // Looked up first, so a missing alias is a 404 before the body is read.
+  if (!get(`SELECT 1 FROM addresses WHERE id = ? AND user_id = ? AND kind = 'alias'`, [id, user.id])) throw notFound('Alias not found');
+  updateAlias(user.id, id, await body(c, aliasPatchSchema), clientIp(c));
   return c.json({ ok: true });
 });
 
 meRoutes.delete('/aliases/:id', (c) => {
   const user = c.get('user');
-  const a = get<{ address: string }>(`SELECT address FROM addresses WHERE id = ? AND user_id = ? AND kind = 'alias' AND created_by = ?`, [intParam(c, 'id'), user.id, user.id]);
-  if (!a) throw notFound('You can only remove aliases you created');
-  run('DELETE FROM addresses WHERE id = ?', [intParam(c, 'id')]);
-  audit(user.id, 'account.alias_deleted', a.address, undefined, clientIp(c));
+  deleteAlias(user.id, intParam(c, 'id'), clientIp(c));
   return c.json({ ok: true });
 });
 
