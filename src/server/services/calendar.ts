@@ -6,7 +6,9 @@
  */
 import { buildIcsFile, buildReply, escapeText, icsStamp, parseIcs, parseLine, type CalendarEvent, type Rsvp } from '../../shared/ics.js';
 import type { CalendarItem } from '../../shared/types.js';
-import { all, get, run } from '../db/index.js';
+import { z } from 'zod';
+import { all, get, insert, now, run } from '../db/index.js';
+import { badRequest, notFound } from '../lib/http.js';
 import { logger } from '../lib/log.js';
 import { escapeHtml } from '../mail/compose.js';
 import { getBlob } from '../mail/blobs.js';
@@ -303,4 +305,43 @@ export function eventFile(row: CalendarEventRow, domain: string): string {
     ...(row.notes ? [`DESCRIPTION:${text(row.notes)}`] : []),
   ];
   return buildIcsFile({ props: lines.map((l) => parseLine(l)!) });
+}
+
+// ── The events people add themselves (web: /api/calendar; JMAP: CalendarEvent) ──
+
+export const DAY = 86_400_000;
+/** A month view asks for six weeks. */
+export const MAX_DAYS = 100;
+/** 9999-12-31, the last day an .ics file can say. */
+const MAX_TS = 253_402_300_799_999;
+
+export const eventSchema = z
+  .object({
+    title: z.string().trim().min(1, 'Add a title').max(300),
+    allDay: z.boolean().default(false),
+    start: z.number().int().min(0).max(MAX_TS),
+    end: z.number().int().min(0).max(MAX_TS),
+    location: z.string().trim().max(500).default(''),
+    notes: z.string().max(10_000).default(''),
+  })
+  .refine((e) => e.end >= e.start, { message: 'The event can’t end before it starts', path: ['end'] })
+  .refine((e) => !e.allDay || (e.start % DAY === 0 && e.end % DAY === 0 && e.end > e.start), { message: 'An all-day event runs from midnight to midnight (UTC)', path: ['start'] });
+
+export type EventInput = z.infer<typeof eventSchema>;
+
+const values = (e: EventInput) => [e.title, e.allDay ? 1 : 0, e.start, e.end, e.location, e.notes];
+
+export function checkRange(from: number, to: number) {
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to <= from || to - from > MAX_DAYS * DAY) throw badRequest(`Pick a range of up to ${MAX_DAYS} days`);
+}
+
+export const createEvent = (userId: number, e: EventInput): number =>
+  insert('INSERT INTO calendar_events (user_id, title, all_day, start_at, end_at, location, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [userId, ...values(e), now()]);
+
+export function updateEvent(userId: number, id: number, e: EventInput) {
+  if (!run('UPDATE calendar_events SET title = ?, all_day = ?, start_at = ?, end_at = ?, location = ?, notes = ? WHERE id = ? AND user_id = ?', [...values(e), id, userId]).changes) throw notFound('Event not found');
+}
+
+export function deleteEvent(userId: number, id: number) {
+  if (!run('DELETE FROM calendar_events WHERE id = ? AND user_id = ?', [id, userId]).changes) throw notFound('Event not found');
 }

@@ -14,6 +14,7 @@ import { icsDownload, inviteFile, inviteFor, replyToInvite } from '../services/c
 import type { Rsvp } from '../../shared/ics.js';
 import { body, browserSessions, clientIp, intParam, requestedAccount, type AppEnv } from '../http/context.js';
 import { audit } from '../services/audit.js';
+import { addBlocked, blockedSchema, createFilter, deleteFilter, filterSchema, listBlocked, listFilters, removeBlocked, updateFilter } from '../services/filters.js';
 import { raiseAlert } from '../services/alerts.js';
 import { parcelNote, parcelRowsOnce } from '../mail/parcel.js';
 import { listSubscriptions, recentPackages } from '../services/mail-lists.js';
@@ -464,76 +465,22 @@ contactRoutes.delete('/:id', (c) => {
 // ── Filters ─────────────────────────────────────────────────────────────────
 
 export const filterRoutes = new Hono<AppEnv>();
-const filterSchema = z.object({
-  name: z.string().max(100).default(''),
-  enabled: z.boolean().default(true),
-  criteria: z.object({
-    from: z.string().max(500).optional(),
-    to: z.string().max(500).optional(),
-    subject: z.string().max(500).optional(),
-    hasWords: z.string().max(500).optional(),
-    doesNotHave: z.string().max(500).optional(),
-    hasAttachment: z.boolean().optional(),
-  }),
-  actions: z.object({
-    skipInbox: z.boolean().optional(),
-    markRead: z.boolean().optional(),
-    star: z.boolean().optional(),
-    important: z.boolean().optional(),
-    labelId: z.number().int().nullable().optional(),
-    forwardTo: z.string().max(254).optional(),
-    trash: z.boolean().optional(),
-    neverSpam: z.boolean().optional(),
-    alwaysSpam: z.boolean().optional(),
-  }),
-});
 
-function validateFilter(userId: number, f: z.infer<typeof filterSchema>) {
-  const c = f.criteria;
-  if (!c.from && !c.to && !c.subject && !c.hasWords && !c.doesNotHave && !c.hasAttachment) throw badRequest('Add at least one condition');
-  if (f.actions.forwardTo && !isEmail(f.actions.forwardTo)) throw badRequest('Invalid forwarding address');
-  if (f.actions.labelId && !get('SELECT 1 FROM labels WHERE id = ? AND user_id = ?', [f.actions.labelId, userId])) throw badRequest('Unknown label');
-}
-
-filterRoutes.get('/', (c) => {
-  const rows = all<any>('SELECT * FROM filters WHERE user_id = ? ORDER BY position, id', [c.get('user').id]);
-  return c.json({ filters: rows.map((r) => ({ id: r.id, name: r.name, enabled: !!r.enabled, criteria: JSON.parse(r.criteria), actions: JSON.parse(r.actions) })) });
-});
+filterRoutes.get('/', (c) => c.json({ filters: listFilters(c.get('user').id) }));
 
 filterRoutes.post('/', async (c) => {
-  const user = c.get('user');
   const f = await body(c, filterSchema);
-  validateFilter(user.id, f);
-  const id = insert('INSERT INTO filters (user_id, name, criteria, actions, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)', [
-    user.id,
-    f.name,
-    JSON.stringify(f.criteria),
-    JSON.stringify(f.actions),
-    f.enabled ? 1 : 0,
-    now(),
-  ]);
-  return c.json({ id });
+  return c.json({ id: createFilter(c.get('user').id, f) });
 });
 
 filterRoutes.put('/:id', async (c) => {
-  const user = c.get('user');
   const f = await body(c, filterSchema);
-  validateFilter(user.id, f);
-  const r = run('UPDATE filters SET name = ?, criteria = ?, actions = ?, enabled = ? WHERE id = ? AND user_id = ?', [
-    f.name,
-    JSON.stringify(f.criteria),
-    JSON.stringify(f.actions),
-    f.enabled ? 1 : 0,
-    intParam(c, 'id'),
-    user.id,
-  ]);
-  if (!r.changes) throw notFound();
+  updateFilter(c.get('user').id, intParam(c, 'id'), f);
   return c.json({ ok: true });
 });
 
 filterRoutes.delete('/:id', (c) => {
-  const r = run('DELETE FROM filters WHERE id = ? AND user_id = ?', [intParam(c, 'id'), c.get('user').id]);
-  if (!r.changes) throw notFound();
+  deleteFilter(c.get('user').id, intParam(c, 'id'));
   return c.json({ ok: true });
 });
 
@@ -541,18 +488,15 @@ filterRoutes.delete('/:id', (c) => {
 
 export const blockedRoutes = new Hono<AppEnv>();
 
-blockedRoutes.get('/', (c) => {
-  const rows = all<any>('SELECT id, pattern, created_at FROM blocked_senders WHERE user_id = ? ORDER BY created_at DESC', [c.get('user').id]);
-  return c.json({ blocked: rows.map((r) => ({ id: r.id, pattern: r.pattern, createdAt: r.created_at })) });
-});
+blockedRoutes.get('/', (c) => c.json({ blocked: listBlocked(c.get('user').id).map((r) => ({ id: r.id, pattern: r.pattern, createdAt: r.created_at })) }));
 
 blockedRoutes.post('/', async (c) => {
-  const { pattern } = await body(c, z.object({ pattern: z.string().min(2).max(254) }));
-  run('INSERT OR IGNORE INTO blocked_senders (user_id, pattern, created_at) VALUES (?, ?, ?)', [c.get('user').id, pattern.trim().toLowerCase(), now()]);
+  const { pattern } = await body(c, blockedSchema);
+  addBlocked(c.get('user').id, pattern);
   return c.json({ ok: true });
 });
 
 blockedRoutes.delete('/:id', (c) => {
-  run('DELETE FROM blocked_senders WHERE id = ? AND user_id = ?', [intParam(c, 'id'), c.get('user').id]);
+  removeBlocked(c.get('user').id, intParam(c, 'id'));
   return c.json({ ok: true });
 });
