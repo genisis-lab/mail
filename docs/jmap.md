@@ -128,10 +128,35 @@ may unlock the admin panel from the app (see below), else `null`.
   only) are the web app's settings that apps can show: `defaultFrom` (one of your addresses,
   or `""` for your mailbox), `signature` (the default, HTML), `signatures` (each address's own,
   which wins over the default; patch one with `signatures/<address>`, and `null` or `""` goes
-  back to the default) and `signatureOnReplies`. Settings that guard the account (forwarding,
-  sign-in alerts, two-step sign-in, app passwords) aren't here on purpose: an app password
-  reads and sends mail, it doesn't get to send your mail elsewhere for good or hide new
-  sign-ins.
+  back to the default) and `signatureOnReplies`. Also settable: `undoSendSeconds` (a whole
+  number, 0 to 30), `showImages` (`"ask"` or `"always"`), `inboxTabs` and `senderPictures`
+  (true or false). Read-only, so an app can show them: `forwardingTo` (the address when
+  forwarding is on, else `null`), `sendingPaused` and `retention` (`{ trashDays, spamDays }`);
+  setting one is `invalidProperties`. Changing the settings that guard the account
+  (forwarding, sign-in alerts, two-step sign-in, app passwords) isn't here on purpose: an app
+  password reads and sends mail, it doesn't get to send your mail elsewhere for good or hide
+  new sign-ins.
+- **Conversations.** `Thread/act` with `{ threadIds, action }` (up to 500 thread ids;
+  unknown ones are ignored) does what the web's conversation menu does and returns
+  `{ changed }`. `action.type` is `"mute"`, `"unmute"`, `"category"` (with `category`:
+  `"primary"`, `"updates"` or `"promotions"`), `"followUp"` (with `at`, a UTCDate in the
+  future), `"cancelFollowUp"` or `"merge"` (two or more threads).
+- **Junk and phishing.** `Email/reportPhishing` with `{ emailId }` moves that sender's mail in
+  the conversation to Spam and alerts the admins, as the web's Report phishing does (received
+  mail only). `Sender/block` with `{ address }` (an address or a domain) blocks the sender and
+  moves their mail in the Inbox and Archive to Spam; it returns `{ address, moved }`.
+- **Sending.** `EmailSubmission/sendNow` with `{ emailId }` skips the rest of an undo-send
+  wait (`invalidArguments` once the message is no longer waiting). `EmailSubmission/retry`
+  with `{ emailId }` tries a failed send again. `PrivateLink/withdraw` with `{ emailId }`
+  stops a private link working now. Each returns `{ emailId }`, and is `forbidden` in a
+  shared mailbox you can't send from.
+- **Saved replies.** `SavedReply/get` and `SavedReply/set` (your own account only) are the
+  web's saved replies: `{ id, name, html, updated }`, with the same limits (200 replies, a
+  name of up to 80 characters, html up to 100,000). `/set` creates, updates `name` and `html`,
+  and destroys; `ifInState` works as usual (`overQuota` past 200).
+- **Vacation.** With this capability, VacationResponse has `contactsOnly` (true or false: the
+  web's "Only reply to my contacts"). A `textBody` is stored as given, and an `htmlBody` as its
+  text, since the web's form is plain text.
 
 **Identity changes.** `Identity/set` updates `name` (your mailbox's name, as Settings →
 Account does; aliases and groups are named by an admin) and `htmlSignature` or
