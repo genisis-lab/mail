@@ -1,8 +1,8 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import type { Category, PackageItem, Subscription, View } from '../../shared/types.js';
+import type { Category, View } from '../../shared/types.js';
 import { CATEGORIES } from '../mail/categorize.js';
-import { all, get, IN_LIST, insert, listParam, now, run, tx } from '../db/index.js';
+import { all, get, IN_LIST, insert, listParam, now, run } from '../db/index.js';
 import { badRequest, forbidden, HttpError, notFound } from '../lib/http.js';
 import { isEmail, normalizeEmail } from '../lib/addr.js';
 import { getBlob } from '../mail/blobs.js';
@@ -14,9 +14,11 @@ import { icsDownload, inviteFile, inviteFor, replyToInvite } from '../services/c
 import type { Rsvp } from '../../shared/ics.js';
 import { body, browserSessions, clientIp, intParam, requestedAccount, type AppEnv } from '../http/context.js';
 import { audit } from '../services/audit.js';
+import { addBlocked, blockedSchema, createFilter, deleteFilter, filterSchema, listBlocked, listFilters, removeBlocked, updateFilter } from '../services/filters.js';
 import { raiseAlert } from '../services/alerts.js';
-import { listPackages, parcelNote, parcelRows, parcelRowsOnce } from '../mail/parcel.js';
-import { proxiedImage } from '../services/image-proxy.js';
+import { parcelNote, parcelRowsOnce } from '../mail/parcel.js';
+import { listSubscriptions, recentPackages } from '../services/mail-lists.js';
+import { contactSchema, createGroup, deleteContact, deleteGroup, exportContacts, groupSchema, groupsFor, importContacts, importSchema, saveContact, updateContact, updateGroup } from '../services/contacts.js';
 import { linkAttachment, linkContent, ownLink, revokeLink } from '../mail/private.js';
 
 export const mailRoutes = new Hono<AppEnv>();
@@ -170,47 +172,13 @@ mailRoutes.get('/recent', (c) => {
 });
 
 /** Packages from shipping mail: on their way, and delivered in the last 60 days. */
-mailRoutes.get('/packages', (c) => {
-  const since = now() - 60 * 86_400_000;
-  const packages: PackageItem[] = listPackages(parcelRows(c.get('user').id))
-    .filter((p) => p.statusAt > since || (p.eta !== null && p.eta > since))
-    .map((p) => ({ ...p, imageUrl: proxiedImage(p.image) }));
-  return c.json({ packages });
-});
+mailRoutes.get('/packages', (c) => c.json({ packages: recentPackages(c.get('user').id) }));
 
 /**
  * Manage subscriptions (like Gmail's): senders of list mail with an unsubscribe
  * link in the last six months, busiest first.
  */
-mailRoutes.get('/subscriptions', (c) => {
-  const user = c.get('user');
-  const t = now();
-  const rows = all<{ sender: string; recent: number; total: number; last_at: number; message_id: number; unsubscribed_at: number | null }>(
-    `SELECT lower(m.from_addr) AS sender, SUM(m.date > ?) AS recent, COUNT(*) AS total, MAX(m.date) AS last_at, MAX(m.id) AS message_id,
-            (SELECT us.created_at FROM unsubscribes us WHERE us.user_id = m.user_id AND us.sender = lower(m.from_addr)) AS unsubscribed_at
-       FROM messages m
-      WHERE m.user_id = ? AND m.direction = 'in' AND COALESCE(m.list_unsubscribe, '') <> '' AND m.date > ? AND m.folder NOT IN ('spam','trash','drafts')
-      GROUP BY lower(m.from_addr)
-      ORDER BY recent DESC, total DESC, last_at DESC
-      LIMIT 300`,
-    [t - 30 * 86_400_000, user.id, t - 182 * 86_400_000],
-  );
-  const names = new Map(
-    rows.length
-      ? all<{ id: number; from_name: string }>(`SELECT id, from_name FROM messages WHERE id IN ${IN_LIST}`, [listParam(rows.map((r) => r.message_id))]).map((r) => [r.id, r.from_name])
-      : [],
-  );
-  const subscriptions: Subscription[] = rows.map((r) => ({
-    sender: r.sender,
-    name: names.get(r.message_id) || r.sender,
-    recent: r.recent,
-    total: r.total,
-    lastAt: r.last_at,
-    messageId: r.message_id,
-    unsubscribedAt: r.unsubscribed_at,
-  }));
-  return c.json({ subscriptions });
-});
+mailRoutes.get('/subscriptions', (c) => c.json({ subscriptions: listSubscriptions(c.get('user').id) }));
 
 mailRoutes.get('/messages/:id', async (c) => {
   const m = await getMessage(c.get('user').id, intParam(c, 'id'));
@@ -398,71 +366,24 @@ labelRoutes.delete('/:id', (c) => {
 // ── Contacts ────────────────────────────────────────────────────────────────
 
 export const contactRoutes = new Hono<AppEnv>();
-const contactSchema = z.object({
-  email: z.string().email().max(254),
-  name: z.string().max(100).default(''),
-  phone: z.string().max(50).default(''),
-  company: z.string().max(100).default(''),
-  notes: z.string().max(5000).default(''),
-});
-
 // Contact groups: a name ("Design team") that adds everyone in it as recipients.
-
-interface GroupRow {
-  id: number;
-  name: string;
-}
-
-function groupsFor(userId: number, q?: string) {
-  const groups = q
-    ? all<GroupRow>('SELECT id, name FROM contact_groups WHERE user_id = ? AND name LIKE ? ORDER BY name LIMIT 5', [userId, `%${q}%`])
-    : all<GroupRow>('SELECT id, name FROM contact_groups WHERE user_id = ? ORDER BY name', [userId]);
-  return groups.map((g) => ({
-    id: g.id,
-    name: g.name,
-    members: all<{ address: string; name: string }>('SELECT address, name FROM contact_group_members WHERE group_id = ? ORDER BY rowid', [g.id]),
-  }));
-}
-
-const groupSchema = z.object({
-  name: z.string().trim().min(1).max(80),
-  members: z.array(z.object({ address: z.string().email().max(254), name: z.string().max(100).default('') })).min(1).max(500),
-});
-
-function saveMembers(groupId: number, members: z.infer<typeof groupSchema>['members']) {
-  run('DELETE FROM contact_group_members WHERE group_id = ?', [groupId]);
-  for (const m of members) run('INSERT OR IGNORE INTO contact_group_members (group_id, address, name) VALUES (?, ?, ?)', [groupId, normalizeEmail(m.address), m.name.trim()]);
-}
 
 contactRoutes.get('/groups', (c) => c.json({ groups: groupsFor(c.get('user').id) }));
 
 contactRoutes.post('/groups', async (c) => {
-  const user = c.get('user');
   const input = await body(c, groupSchema);
-  if (get('SELECT 1 FROM contact_groups WHERE user_id = ? AND name = ?', [user.id, input.name])) throw badRequest('You already have a group with that name');
-  const id = tx(() => {
-    const gid = insert('INSERT INTO contact_groups (user_id, name, created_at) VALUES (?, ?, ?)', [user.id, input.name, now()]);
-    saveMembers(gid, input.members);
-    return gid;
-  });
-  return c.json({ id });
+  return c.json({ id: createGroup(c.get('user').id, input) });
 });
 
 contactRoutes.put('/groups/:id', async (c) => {
-  const user = c.get('user');
   const id = intParam(c, 'id');
   const input = await body(c, groupSchema);
-  if (!get('SELECT 1 FROM contact_groups WHERE id = ? AND user_id = ?', [id, user.id])) throw notFound();
-  if (get('SELECT 1 FROM contact_groups WHERE user_id = ? AND name = ? AND id != ?', [user.id, input.name, id])) throw badRequest('You already have a group with that name');
-  tx(() => {
-    run('UPDATE contact_groups SET name = ? WHERE id = ?', [input.name, id]);
-    saveMembers(id, input.members);
-  });
+  updateGroup(c.get('user').id, id, input);
   return c.json({ ok: true });
 });
 
 contactRoutes.delete('/groups/:id', (c) => {
-  if (!run('DELETE FROM contact_groups WHERE id = ? AND user_id = ?', [intParam(c, 'id'), c.get('user').id]).changes) throw notFound();
+  deleteGroup(c.get('user').id, intParam(c, 'id'));
   return c.json({ ok: true });
 });
 
@@ -509,97 +430,20 @@ contactRoutes.get('/', (c) => {
 });
 
 contactRoutes.post('/', async (c) => {
-  const user = c.get('user');
-  const input = await body(c, contactSchema);
-  run(
-    `INSERT INTO contacts (user_id, email, name, phone, company, notes, saved, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-     ON CONFLICT(user_id, email) DO UPDATE SET name = excluded.name, phone = excluded.phone, company = excluded.company, notes = excluded.notes, saved = 1`,
-    [user.id, normalizeEmail(input.email), input.name, input.phone, input.company, input.notes, now()],
-  );
+  saveContact(c.get('user').id, await body(c, contactSchema));
   return c.json({ ok: true });
 });
 
 /** Bulk import (the browser parses CSV / vCard files). Existing contacts keep their details unless the file has more. */
 contactRoutes.post('/import', async (c) => {
   const user = c.get('user');
-  const { contacts } = await body(
-    c,
-    z.object({
-      contacts: z
-        .array(
-          z.object({
-            email: z.string().max(254),
-            name: z.string().max(100).default(''),
-            phone: z.string().max(50).default(''),
-            company: z.string().max(100).default(''),
-            notes: z.string().max(5000).default(''),
-          }),
-        )
-        .min(1)
-        .max(5000),
-    }),
-  );
-  let added = 0;
-  let updated = 0;
-  let skipped = 0;
-  tx(() => {
-    for (const ct of contacts) {
-      const email = normalizeEmail(ct.email);
-      if (!isEmail(email)) {
-        skipped++;
-        continue;
-      }
-      const existing = get<{ id: number }>('SELECT id FROM contacts WHERE user_id = ? AND email = ?', [user.id, email]);
-      if (existing) {
-        run(
-          `UPDATE contacts SET name = COALESCE(NULLIF(?, ''), name), phone = COALESCE(NULLIF(?, ''), phone), company = COALESCE(NULLIF(?, ''), company),
-             notes = COALESCE(NULLIF(?, ''), notes), saved = 1 WHERE id = ?`,
-          [ct.name.trim(), ct.phone.trim(), ct.company.trim(), ct.notes.trim(), existing.id],
-        );
-        updated++;
-      } else {
-        insert('INSERT INTO contacts (user_id, email, name, phone, company, notes, saved, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)', [
-          user.id,
-          email,
-          ct.name.trim(),
-          ct.phone.trim(),
-          ct.company.trim(),
-          ct.notes.trim(),
-          now(),
-        ]);
-        added++;
-      }
-    }
-  });
-  return c.json({ added, updated, skipped });
+  const { contacts } = await body(c, z.object({ contacts: importSchema }));
+  return c.json(importContacts(user.id, contacts));
 });
-
-const vEscape = (s: string) => s.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/([,;])/g, '\\$1');
-const csvCell = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
 
 contactRoutes.get('/export', (c) => {
   const format = c.req.query('format') === 'csv' ? 'csv' : 'vcf';
-  const rows = all<any>('SELECT * FROM contacts WHERE user_id = ? AND saved = 1 ORDER BY name COLLATE NOCASE, email', [c.get('user').id]);
-  const out =
-    format === 'csv'
-      ? ['Name,Email,Phone,Company,Notes', ...rows.map((r) => [r.name, r.email, r.phone, r.company, r.notes].map(csvCell).join(','))].join('\r\n') + '\r\n'
-      : rows
-          .map((r) =>
-            [
-              'BEGIN:VCARD',
-              'VERSION:3.0',
-              `FN:${vEscape(r.name || r.email)}`,
-              `EMAIL;TYPE=INTERNET:${r.email}`,
-              r.phone ? `TEL:${vEscape(r.phone)}` : '',
-              r.company ? `ORG:${vEscape(r.company)}` : '',
-              r.notes ? `NOTE:${vEscape(r.notes)}` : '',
-              'END:VCARD',
-            ]
-              .filter(Boolean)
-              .join('\r\n'),
-          )
-          .join('\r\n') + '\r\n';
-  return new Response(out, {
+  return new Response(exportContacts(c.get('user').id, format), {
     headers: {
       'Content-Type': format === 'csv' ? 'text/csv; charset=utf-8' : 'text/vcard; charset=utf-8',
       'Content-Disposition': `attachment; filename="contacts.${format}"`,
@@ -609,98 +453,34 @@ contactRoutes.get('/export', (c) => {
 
 contactRoutes.put('/:id', async (c) => {
   const input = await body(c, contactSchema);
-  const r = run(`UPDATE contacts SET email = ?, name = ?, phone = ?, company = ?, notes = ?, saved = 1 WHERE id = ? AND user_id = ?`, [
-    normalizeEmail(input.email),
-    input.name,
-    input.phone,
-    input.company,
-    input.notes,
-    intParam(c, 'id'),
-    c.get('user').id,
-  ]);
-  if (!r.changes) throw notFound();
+  if (!updateContact(c.get('user').id, intParam(c, 'id'), input)) throw notFound();
   return c.json({ ok: true });
 });
 
 contactRoutes.delete('/:id', (c) => {
-  const r = run('DELETE FROM contacts WHERE id = ? AND user_id = ?', [intParam(c, 'id'), c.get('user').id]);
-  if (!r.changes) throw notFound();
+  if (!deleteContact(c.get('user').id, intParam(c, 'id'))) throw notFound();
   return c.json({ ok: true });
 });
 
 // ── Filters ─────────────────────────────────────────────────────────────────
 
 export const filterRoutes = new Hono<AppEnv>();
-const filterSchema = z.object({
-  name: z.string().max(100).default(''),
-  enabled: z.boolean().default(true),
-  criteria: z.object({
-    from: z.string().max(500).optional(),
-    to: z.string().max(500).optional(),
-    subject: z.string().max(500).optional(),
-    hasWords: z.string().max(500).optional(),
-    doesNotHave: z.string().max(500).optional(),
-    hasAttachment: z.boolean().optional(),
-  }),
-  actions: z.object({
-    skipInbox: z.boolean().optional(),
-    markRead: z.boolean().optional(),
-    star: z.boolean().optional(),
-    important: z.boolean().optional(),
-    labelId: z.number().int().nullable().optional(),
-    forwardTo: z.string().max(254).optional(),
-    trash: z.boolean().optional(),
-    neverSpam: z.boolean().optional(),
-    alwaysSpam: z.boolean().optional(),
-  }),
-});
 
-function validateFilter(userId: number, f: z.infer<typeof filterSchema>) {
-  const c = f.criteria;
-  if (!c.from && !c.to && !c.subject && !c.hasWords && !c.doesNotHave && !c.hasAttachment) throw badRequest('Add at least one condition');
-  if (f.actions.forwardTo && !isEmail(f.actions.forwardTo)) throw badRequest('Invalid forwarding address');
-  if (f.actions.labelId && !get('SELECT 1 FROM labels WHERE id = ? AND user_id = ?', [f.actions.labelId, userId])) throw badRequest('Unknown label');
-}
-
-filterRoutes.get('/', (c) => {
-  const rows = all<any>('SELECT * FROM filters WHERE user_id = ? ORDER BY position, id', [c.get('user').id]);
-  return c.json({ filters: rows.map((r) => ({ id: r.id, name: r.name, enabled: !!r.enabled, criteria: JSON.parse(r.criteria), actions: JSON.parse(r.actions) })) });
-});
+filterRoutes.get('/', (c) => c.json({ filters: listFilters(c.get('user').id) }));
 
 filterRoutes.post('/', async (c) => {
-  const user = c.get('user');
   const f = await body(c, filterSchema);
-  validateFilter(user.id, f);
-  const id = insert('INSERT INTO filters (user_id, name, criteria, actions, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)', [
-    user.id,
-    f.name,
-    JSON.stringify(f.criteria),
-    JSON.stringify(f.actions),
-    f.enabled ? 1 : 0,
-    now(),
-  ]);
-  return c.json({ id });
+  return c.json({ id: createFilter(c.get('user').id, f) });
 });
 
 filterRoutes.put('/:id', async (c) => {
-  const user = c.get('user');
   const f = await body(c, filterSchema);
-  validateFilter(user.id, f);
-  const r = run('UPDATE filters SET name = ?, criteria = ?, actions = ?, enabled = ? WHERE id = ? AND user_id = ?', [
-    f.name,
-    JSON.stringify(f.criteria),
-    JSON.stringify(f.actions),
-    f.enabled ? 1 : 0,
-    intParam(c, 'id'),
-    user.id,
-  ]);
-  if (!r.changes) throw notFound();
+  updateFilter(c.get('user').id, intParam(c, 'id'), f);
   return c.json({ ok: true });
 });
 
 filterRoutes.delete('/:id', (c) => {
-  const r = run('DELETE FROM filters WHERE id = ? AND user_id = ?', [intParam(c, 'id'), c.get('user').id]);
-  if (!r.changes) throw notFound();
+  deleteFilter(c.get('user').id, intParam(c, 'id'));
   return c.json({ ok: true });
 });
 
@@ -708,18 +488,15 @@ filterRoutes.delete('/:id', (c) => {
 
 export const blockedRoutes = new Hono<AppEnv>();
 
-blockedRoutes.get('/', (c) => {
-  const rows = all<any>('SELECT id, pattern, created_at FROM blocked_senders WHERE user_id = ? ORDER BY created_at DESC', [c.get('user').id]);
-  return c.json({ blocked: rows.map((r) => ({ id: r.id, pattern: r.pattern, createdAt: r.created_at })) });
-});
+blockedRoutes.get('/', (c) => c.json({ blocked: listBlocked(c.get('user').id).map((r) => ({ id: r.id, pattern: r.pattern, createdAt: r.created_at })) }));
 
 blockedRoutes.post('/', async (c) => {
-  const { pattern } = await body(c, z.object({ pattern: z.string().min(2).max(254) }));
-  run('INSERT OR IGNORE INTO blocked_senders (user_id, pattern, created_at) VALUES (?, ?, ?)', [c.get('user').id, pattern.trim().toLowerCase(), now()]);
+  const { pattern } = await body(c, blockedSchema);
+  addBlocked(c.get('user').id, pattern);
   return c.json({ ok: true });
 });
 
 blockedRoutes.delete('/:id', (c) => {
-  run('DELETE FROM blocked_senders WHERE id = ? AND user_id = ?', [intParam(c, 'id'), c.get('user').id]);
+  removeBlocked(c.get('user').id, intParam(c, 'id'));
   return c.json({ ok: true });
 });

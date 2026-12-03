@@ -6,6 +6,7 @@
  * the original MIME tree. The original is always available as the email's blob.
  */
 import type { Addr, Folder } from '../../shared/types.js';
+import { config } from '../config.js';
 import { all, get, IN_LIST, listParam, now, run, tx } from '../db/index.js';
 import { escapeHtml, newMessageId, textToHtml } from '../mail/compose.js';
 import { loadBody } from '../mail/body.js';
@@ -15,6 +16,8 @@ import { saveDraft } from '../mail/send.js';
 import { HOLD_MESSAGE, onLegalHold, purgeMessages } from '../mail/store.js';
 import { rememberSenders } from '../mail/sender-verdicts.js';
 import { cleanMessageId, formatAddr, normalizeEmail } from '../lib/addr.js';
+import { PRIVATE_LINK, spoofed } from '../mail/threads.js';
+import { proxyOn, signedImages, IMAGE_PATH, normalizeImageUrl } from '../services/image-proxy.js';
 import { inviteFor } from '../services/calendar.js';
 import { importRaw, QuotaExceeded } from '../services/mail-import.js';
 import { rawMessage, readBlob } from './blobs.js';
@@ -27,7 +30,9 @@ import { applyPatch, CAP, checkSetSize, getIds, getProperties, isObject, method,
 
 // ── Rows ────────────────────────────────────────────────────────────────────
 
-const ROW_COLS = `m.*, t.created_at AS thread_created_at`;
+/** The thread's mute and follow-up, a teammate who sent it and its private link ride along for Wren's extra properties. */
+const ROW_COLS = `m.*, t.created_at AS thread_created_at, t.muted AS thread_muted, t.follow_up_at AS thread_follow_up_at,
+  (SELECT sb.name FROM users sb WHERE sb.id = m.sent_by) AS sent_by_name, (SELECT sb.email FROM users sb WHERE sb.id = m.sent_by) AS sent_by_email, ${PRIVATE_LINK}`;
 
 interface LabelRef {
   id: number;
@@ -271,14 +276,52 @@ async function invite(userId: number, messageId: number) {
   return v && { ...v, start: v.start === null ? null : utcDate(v.start), end: v.end === null ? null : utcDate(v.end) };
 }
 
+/** Wren's read-only message details (CAP.wren), as the web app's message view shows them. */
+const WREN_DETAIL_PROPS = ['images', 'category', 'muted', 'followUpAt', 'nudged', 'code', 'spoofWarning', 'authResults', 'spamScore', 'deliveredTo', 'sentBy', 'privateLink'];
+
+/** Wren's extra Email properties for one row; null (or false) where there is nothing. */
+function wrenDetails(r: any, props: Set<string>, base: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const set = (name: string, value: () => unknown) => {
+    if (props.has(name)) out[name] = value();
+  };
+  // Each picture by its proxied address, made absolute for an app.
+  set('images', () => {
+    const sigs = signedImages(r.html_body);
+    return proxyOn() && sigs ? Object.fromEntries(Object.entries(sigs).map(([u, sig]) => [u, `${base}${IMAGE_PATH}${sig}?u=${encodeURIComponent(normalizeImageUrl(u) ?? u)}`])) : null;
+  });
+  set('category', () => r.category ?? 'primary');
+  set('muted', () => !!r.thread_muted);
+  set('followUpAt', () => (r.thread_follow_up_at ? utcDate(r.thread_follow_up_at) : null));
+  set('nudged', () => r.nudged_at !== null && r.nudged_at !== undefined);
+  set('code', () => (r.direction === 'in' ? (r.otp ?? null) : null));
+  set('spoofWarning', () => spoofed(r));
+  set('authResults', () => {
+    try {
+      return r.auth_results ? JSON.parse(r.auth_results) : null;
+    } catch {
+      return null;
+    }
+  });
+  set('spamScore', () => r.spam_score ?? null);
+  set('deliveredTo', () => r.delivered_to ?? null);
+  set('sentBy', () => (r.sent_by && r.sent_by !== r.user_id && r.sent_by_email ? { name: r.sent_by_name ?? '', email: r.sent_by_email } : null));
+  set('privateLink', () => {
+    const p = r.private_link ? JSON.parse(r.private_link) : null;
+    return p && { days: p.days, expiresAt: utcDate(p.expiresAt) };
+  });
+  return out;
+}
+
 method('Email/get', CAP.mail, async (args, ctx) => {
   const wanted = getIds(args, ctx, false)!;
-  const known = [...ALL_PROPS, ...(ctx.using.has(CAP.snooze) ? ['snoozed'] : []), ...(ctx.using.has(CAP.wren) ? ['invite', 'canUnsubscribe', 'unsubscribed'] : [])];
+  const known = [...ALL_PROPS, ...(ctx.using.has(CAP.snooze) ? ['snoozed'] : []), ...(ctx.using.has(CAP.wren) ? ['invite', 'canUnsubscribe', 'unsubscribed', ...WREN_DETAIL_PROPS] : [])];
   const props = getProperties(args, known, DEFAULT_PROPS);
   for (const p of props) if (p.startsWith('header:') && !parseHeaderProperty(p)) throw new MethodError('invalidArguments', `Bad header property ${p}`);
   const state = currentState(ctx.user.id);
   const rows = loadRows(ctx.user.id, wanted);
   const labels = labelsOf([...rows.values()].map((r) => r.id));
+  const base = config.publicUrl.replace(/\/+$/, '');
   const list: unknown[] = [];
   const notFound: string[] = [];
   for (const id of wanted) {
@@ -290,6 +333,7 @@ method('Email/get', CAP.mail, async (args, ctx) => {
       // Wren's list-mail properties (CAP.wren), as the web app's Unsubscribe button has them.
       if (props.has('canUnsubscribe')) email.canUnsubscribe = r.direction === 'in' && /<(https:|mailto:)/i.test(r.list_unsubscribe ?? '');
       if (props.has('unsubscribed')) email.unsubscribed = !!get('SELECT 1 FROM unsubscribes WHERE user_id = ? AND sender = ?', [ctx.user.id, normalizeEmail(r.from_addr ?? '')]);
+      if (ctx.using.has(CAP.wren)) Object.assign(email, wrenDetails(r, props, base));
       list.push(email);
     }
   }
@@ -383,7 +427,7 @@ function ftsQuery(text: unknown, column?: string): string | null {
   return terms.map((t) => (column ? `${column} : ${t}` : t)).join(' AND ');
 }
 
-function conditionSql(userId: number, f: Record<string, unknown>, params: unknown[]): string {
+function conditionSql(userId: number, f: Record<string, unknown>, params: unknown[], wren: boolean): string {
   const parts: string[] = [];
   for (const [k, v] of Object.entries(f)) {
     switch (k) {
@@ -465,6 +509,19 @@ function conditionSql(userId: number, f: Record<string, unknown>, params: unknow
         }
         break;
       }
+      case 'category':
+      case 'nudged':
+        // Wren's inbox tabs and nudged sent mail (CAP.wren).
+        if (!wren) throw new MethodError('unsupportedFilter', `Unsupported filter ${k}`);
+        if (k === 'category') {
+          if (v !== 'primary' && v !== 'updates' && v !== 'promotions') throw new MethodError('unsupportedFilter', 'category is primary, updates or promotions');
+          params.push(v);
+          parts.push('m.category = ?');
+        } else {
+          if (typeof v !== 'boolean') throw new MethodError('unsupportedFilter', 'nudged is true or false');
+          parts.push(v ? 'm.nudged_at IS NOT NULL' : 'm.nudged_at IS NULL');
+        }
+        break;
       default:
         throw new MethodError('unsupportedFilter', `Unsupported filter ${k}`);
     }
@@ -472,20 +529,20 @@ function conditionSql(userId: number, f: Record<string, unknown>, params: unknow
   return parts.length ? parts.map((p) => `(${p})`).join(' AND ') : '1';
 }
 
-export function filterSql(userId: number, filter: unknown, params: unknown[], depth = 0): string {
+export function filterSql(userId: number, filter: unknown, params: unknown[], wren = false, depth = 0): string {
   if (filter === null || filter === undefined) return '1';
   if (!isObject(filter)) throw new MethodError('invalidArguments', 'filter must be an object');
   if (depth > 6) throw new MethodError('unsupportedFilter', 'The filter is nested too deeply');
   if ('operator' in filter) {
     const conds = Array.isArray(filter.conditions) ? filter.conditions : null;
     if (!conds) throw new MethodError('invalidArguments', 'A FilterOperator needs conditions');
-    const inner = conds.map((c) => `(${filterSql(userId, c, params, depth + 1)})`);
+    const inner = conds.map((c) => `(${filterSql(userId, c, params, wren, depth + 1)})`);
     if (filter.operator === 'AND') return inner.join(' AND ') || '1';
     if (filter.operator === 'OR') return inner.join(' OR ') || '0';
     if (filter.operator === 'NOT') return `NOT (${inner.join(' OR ') || '0'})`;
     throw new MethodError('invalidArguments', `Unknown operator ${String(filter.operator)}`);
   }
-  return conditionSql(userId, filter, params);
+  return conditionSql(userId, filter, params, wren);
 }
 
 function sortSql(sort: unknown, params: unknown[]): { exprs: string[]; dirs: string[] } {
@@ -525,12 +582,12 @@ function sortSql(sort: unknown, params: unknown[]): { exprs: string[]; dirs: str
 }
 
 /** SQL for the ordered ids of a query (the caller adds LIMIT/OFFSET). */
-function querySql(userId: number, args: Record<string, any>): { sql: string; params: unknown[]; countSql: string } {
+function querySql(userId: number, args: Record<string, any>, wren: boolean): { sql: string; params: unknown[]; countSql: string } {
   const params: unknown[] = [];
   const sort = sortSql(args.sort, params);
   // Sort parameters come first (they're in the SELECT list), then the user id, then the filter's.
   const sortParams = params.splice(0);
-  const where = filterSql(userId, args.filter, params);
+  const where = filterSql(userId, args.filter, params, wren);
   if (params.length > 90) throw new MethodError('unsupportedFilter', 'The filter is too large');
   const cols = sort.exprs.map((e, i) => `${e} AS s${i}`).join(', ');
   const order = sort.exprs.map((_, i) => `s${i} ${sort.dirs[i]}`).join(', ');
@@ -549,7 +606,7 @@ function querySql(userId: number, args: Record<string, any>): { sql: string; par
 const MAX_QUERY_LIMIT = 1000;
 
 method('Email/query', CAP.mail, (args, ctx) => {
-  const q = querySql(ctx.user.id, args);
+  const q = querySql(ctx.user.id, args, ctx.using.has(CAP.wren));
   const total = get<{ c: number }>(q.countSql, q.params)?.c ?? 0;
   let position = Number.isInteger(args.position) ? args.position : 0;
   if (position < 0) position = Math.max(0, total + position);

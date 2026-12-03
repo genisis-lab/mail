@@ -280,14 +280,14 @@ export function toDetail(r: any, atts: AttachmentInfo[], labels: number[]): Mess
 }
 
 /** Whether a message goes out (or went out) as a private link (mail/private.ts): for toDetail. */
-const PRIVATE_LINK = `(SELECT json_object('days', days, 'expiresAt', expires_at) FROM private_links pl WHERE pl.message_id = m.id) AS private_link`;
+export const PRIVATE_LINK = `(SELECT json_object('days', days, 'expiresAt', expires_at) FROM private_links pl WHERE pl.message_id = m.id) AS private_link`;
 
 /**
  * Mail that claims to come from one of this server's own domains, arrived from
  * outside, and failed every authentication check the receiving side reported.
  * No reported results means no warning (nothing to judge by).
  */
-function spoofed(r: any): boolean {
+export function spoofed(r: any): boolean {
   if (r.direction !== 'in' || ['local', 'system', 'import'].includes(r.source ?? '')) return false;
   const auth = r.auth_results ? (JSON.parse(r.auth_results) as Record<string, string>) : null;
   if (!auth || !['spf', 'dkim', 'dmarc'].some((k) => auth[k])) return false;

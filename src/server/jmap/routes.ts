@@ -18,6 +18,8 @@ import { authenticateAppPassword } from '../http/app-password.js';
 import { getSettings } from '../settings.js';
 import { mustChangePassword, mustSetup2fa, type UserRow } from '../services/users.js';
 import { adminRole, askWeb, finishUnlock, lockAdmin, sendEmailCode, startUnlock } from '../services/admin-unlock.js';
+import { avatarResponse } from '../routes/avatars.js';
+import { proxyOn } from '../services/image-proxy.js';
 import { readBlob, storeUploadBlob } from './blobs.js';
 import { problem } from './errors.js';
 import { accountId } from './ids.js';
@@ -31,6 +33,10 @@ import './submission.js';
 import './extras.js';
 import './contacts.js';
 import './wren.js';
+import './wren-people.js';
+import './wren-calendar.js';
+import './wren-filters.js';
+import './wren-pgp.js';
 
 type JmapEnv = { Variables: { user: UserRow; keyId: number } };
 
@@ -75,6 +81,16 @@ async function limited(key: string, max: number, limit: string, fn: () => Promis
 }
 
 const maxUploadBytes = () => getSettings()['limits.maxAttachmentMb'] * 1024 * 1024;
+/** What Wren's extension offers an app, so it can hide what an older or self-hosted server lacks. "images" needs the picture proxy; the last three are settings of the person's own. */
+function features(personal: boolean): string[] {
+  const list = ['images', 'avatars', 'categories', 'labelColors', 'threadActions', 'safety', 'codes', 'privateLinks', 'nudges', 'report', 'sendNow', 'retry'];
+  if (personal) {
+    list.push('savedReplies', 'settings', 'vacationContactsOnly', 'contacts', 'packages', 'subscriptions', 'aliases', 'savedSearches');
+    list.push('calendar', 'filters', 'blocked', 'pgpKeys');
+  }
+  return proxyOn() ? list : list.filter((f) => f !== 'images');
+}
+
 const base = () => config.publicUrl.replace(/\/+$/, '');
 
 function session(user: UserRow) {
@@ -110,7 +126,8 @@ function session(user: UserRow) {
       [CAP.vacation]: {},
       [CAP.snooze]: {},
       [CAP.contacts]: {},
-      [CAP.wren]: {},
+      // avatarUrl: where an app fetches a person's picture (a template, like downloadUrl).
+      [CAP.wren]: { avatarUrl: `${base()}/jmap/avatar/{accountId}/{address}` },
     },
     accounts: {
       [id]: {
@@ -125,14 +142,14 @@ function session(user: UserRow) {
           [CAP.snooze]: {},
           [CAP.contacts]: { mayCreateAddressBook: false },
           // adminRole: who may unlock the admin panel in a native app (/jmap/admin/unlock), else null.
-          [CAP.wren]: { canSend: true, unsubscribe: true, preferences: true, adminRole: adminRole(user) },
+          [CAP.wren]: { canSend: true, unsubscribe: true, preferences: true, adminRole: adminRole(user), features: features(true) },
         },
       },
       // Each shared mailbox they belong to is another account. Members who can't send still read and write drafts, so none is read-only.
       ...Object.fromEntries(
         sharedAccounts(user.id).map(({ box, canSend }) => [
           accountId(box.id),
-          { name: box.email, isPersonal: false, isReadOnly: false, accountCapabilities: { [CAP.mail]: mail, [CAP.submission]: submission, [CAP.snooze]: {}, [CAP.wren]: { canSend, unsubscribe: true } } },
+          { name: box.email, isPersonal: false, isReadOnly: false, accountCapabilities: { [CAP.mail]: mail, [CAP.submission]: submission, [CAP.snooze]: {}, [CAP.wren]: { canSend, unsubscribe: true, features: features(false) } } },
         ]),
       ),
     },
@@ -231,6 +248,13 @@ jmapRoutes.get('/jmap/download/:accountId/:blobId/:name', async (c) => {
       'Cache-Control': box.id === c.get('user').id ? 'private, max-age=31536000, immutable' : 'no-store',
     },
   });
+});
+
+/** The picture for an address, as the web's /api/avatars/:address answers (the account's own settings and rate limit). */
+jmapRoutes.get('/jmap/avatar/:accountId/:address', async (c) => {
+  const box = mailboxOf(c);
+  if (!box) return c.json({ error: 'Not found' }, 404);
+  return avatarResponse(box.id, c.req.param('address'), c.req.header('if-none-match'), 'Authorization');
 });
 
 jmapRoutes.post('/jmap/upload/:accountId/', async (c) => {
