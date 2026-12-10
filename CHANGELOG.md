@@ -16,6 +16,12 @@ lists every account's inbox together, newest first; a conversation opens in its 
 **Storage and search.** Settings → General shows how much of your storage is used, with
 a warning when it's nearly full. Search results highlight the words you searched for.
 
+**Search reads the same everywhere.** Searches are read by the same parser as Wren for Mac
+(built from Rust to WebAssembly), so a search finds the same mail in both. Dates can also be
+written as Gmail writes them (`before:11/05/2026`, month first), a day that doesn't exist
+(`2026/02/30`) is no longer moved to the next month, and dates other than these and ISO 8601
+times aren't read as dates any more.
+
 **More for mail apps (JMAP).** Contacts over JMAP (RFC 9610, read only): your saved
 contacts and the people you've written to, for address suggestions. Wren's own extension
 adds calendar invitations (an `invite` property on emails and `Invite/reply`), sending as

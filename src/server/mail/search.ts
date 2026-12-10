@@ -6,7 +6,13 @@
  * before: after: older_than: newer_than: larger: smaller: filename:
  * deliveredto: category:primary|updates|promotions and negation with a
  * leading "-".
+ *
+ * The search is read by Wren's shared parser (`parseSearch`), and only the SQL
+ * is built here. wren-search.wasm is built from engine/search in
+ * genisis-lab/wren-mac with its scripts/build-search-wasm.sh; don't edit it here.
  */
+
+import searchWasm from './wren-search.wasm';
 
 export interface SqlFragment {
   where: string[];
@@ -21,44 +27,61 @@ interface Token {
   negate: boolean;
 }
 
+/**
+ * What a word of a search asks for, as Wren's shared search parser reads it. The parser is Rust (engine/search in
+ * genisis-lab/wren-mac), built to WebAssembly (wren-search.wasm), and the Mac app runs the same code, so a search
+ * means the same in both. Dates and sizes are in `number` (milliseconds since 1970, bytes).
+ */
+export interface SearchPart {
+  kind:
+    | 'text' | 'from' | 'to' | 'cc' | 'bcc' | 'subject' | 'deliveredTo' | 'filename' | 'label' | 'category'
+    | 'hasAttachment' | 'hasLabels' | 'hasPackage' | 'unread' | 'read' | 'starred' | 'important' | 'snoozed'
+    | 'in' | 'anywhere' | 'before' | 'after' | 'larger' | 'smaller';
+  value?: string;
+  number?: number;
+  negate: boolean;
+  /** The word as typed. */
+  typed: string;
+}
+
+interface SearchEngine {
+  memory: WebAssembly.Memory;
+  wren_alloc(len: number): number;
+  wren_out_len(): number;
+  wren_search_parse(ptr: number, len: number, now: number): number;
+  wren_search_tokens(ptr: number, len: number): number;
+}
+
+let engine: SearchEngine | undefined;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/** Runs one of the parser's calls on `text` and reads its JSON answer. */
+function callEngine<T>(text: string, run: (e: SearchEngine, ptr: number, len: number) => number): T {
+  engine ??= new WebAssembly.Instance(searchWasm, {}).exports as unknown as SearchEngine;
+  const bytes = encoder.encode(text);
+  const ptr = engine.wren_alloc(bytes.length);
+  new Uint8Array(engine.memory.buffer, ptr, bytes.length).set(bytes);
+  const out = run(engine, ptr, bytes.length);
+  return JSON.parse(decoder.decode(new Uint8Array(engine.memory.buffer, out, engine.wren_out_len()))) as T;
+}
+
+/** The words of a search as typed: words, key:value pairs and "quoted words", each maybe with a leading "-". */
 export function tokenize(q: string): Token[] {
-  const out: Token[] = [];
-  const re = /(-)?(?:([a-z_]+):)?(?:"([^"]*)"|(\S+))/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(q))) {
-    const negate = !!m[1];
-    const key = m[2]?.toLowerCase() ?? null;
-    const value = m[3] ?? m[4] ?? '';
-    if (!value && !key) continue;
-    out.push({ key, value, negate });
-  }
-  return out;
+  const tokens = callEngine<(Token & { typed: string })[]>(q, (e, ptr, len) => e.wren_search_tokens(ptr, len));
+  return tokens.map(({ key, value, negate }) => ({ key, value, negate }));
+}
+
+/**
+ * A search read into terms. Only the first 24 words count, so a query stays well under SQLite's bound-parameter
+ * limit (100 on Durable Objects); words that ask for nothing Wren knows (is:sparkly, a date that isn't one) are
+ * left out. older_than: and newer_than: count back from `now`.
+ */
+export function parseSearch(q: string, now = Date.now()): SearchPart[] {
+  return callEngine<SearchPart[]>(q, (e, ptr, len) => e.wren_search_parse(ptr, len, now));
 }
 
 const like = (s: string) => `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-
-function parseDate(v: string): number | null {
-  const m = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/.exec(v);
-  if (m) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  const t = Date.parse(v);
-  return Number.isNaN(t) ? null : t;
-}
-
-function parseRelative(v: string): number | null {
-  const m = /^(\d+)([dmy])$/i.exec(v);
-  if (!m) return null;
-  const n = Number(m[1]);
-  const unit = m[2].toLowerCase();
-  const day = 86_400_000;
-  return n * (unit === 'd' ? day : unit === 'm' ? 30 * day : 365 * day);
-}
-
-function parseSize(v: string): number | null {
-  const m = /^(\d+(?:\.\d+)?)([kmg]?)b?$/i.exec(v);
-  if (!m) return null;
-  const mult = { '': 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2].toLowerCase() as '' | 'k' | 'm' | 'g'];
-  return Math.round(Number(m[1]) * mult);
-}
 
 /** Quote a term for FTS5 so user input can't inject operators. */
 export function ftsTerm(word: string, prefix = true): string {
@@ -66,8 +89,6 @@ export function ftsTerm(word: string, prefix = true): string {
   if (!clean) return '';
   return `"${clean}"${prefix && !/\s/.test(clean) ? '*' : ''}`;
 }
-
-const FOLDERS = new Set(['inbox', 'sent', 'drafts', 'archive', 'spam', 'trash']);
 
 export function buildSearch(q: string, userId: number, now = Date.now()): SqlFragment {
   const where: string[] = [];
@@ -80,10 +101,10 @@ export function buildSearch(q: string, userId: number, now = Date.now()): SqlFra
     params.push(...p);
   };
 
-  // Bounded so a query stays well under SQLite's bound-parameter limit (100 on Durable Objects).
-  for (const t of tokenize(q).slice(0, 24)) {
-    const v = t.value;
-    switch (t.key) {
+  for (const t of parseSearch(q, now)) {
+    const v = t.value ?? '';
+    const n = t.number ?? 0;
+    switch (t.kind) {
       case 'from':
         cond(`(m.from_addr LIKE ? ESCAPE '\\' OR m.from_name LIKE ? ESCAPE '\\')`, t.negate, like(v), like(v));
         break;
@@ -99,11 +120,12 @@ export function buildSearch(q: string, userId: number, now = Date.now()): SqlFra
       case 'subject':
         cond(`m.subject LIKE ? ESCAPE '\\'`, t.negate, like(v));
         break;
-      case 'deliveredto':
+      case 'deliveredTo':
         cond(`COALESCE(m.delivered_to, '') LIKE ? ESCAPE '\\'`, t.negate, like(v));
         break;
       case 'category':
-        cond(`m.category = ?`, t.negate, v.toLowerCase() === 'social' || v.toLowerCase() === 'forums' ? 'updates' : v.toLowerCase());
+        // The parser reads social and forums as updates.
+        cond(`m.category = ?`, t.negate, v);
         break;
       case 'label':
         cond(
@@ -113,66 +135,56 @@ export function buildSearch(q: string, userId: number, now = Date.now()): SqlFra
           v,
         );
         break;
-      case 'has':
-        if (/^attachments?$/i.test(v)) cond('m.has_attachments = 1', t.negate);
-        else if (/^(user)?labels?$/i.test(v)) cond('EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id)', t.negate);
+      case 'hasAttachment':
+        cond('m.has_attachments = 1', t.negate);
+        break;
+      case 'hasLabels':
+        cond('EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id)', t.negate);
+        break;
+      case 'hasPackage':
         // Shipping mail (not an order confirmation still waiting for its shipping email).
-        else if (/^(packages?|tracking)$/i.test(v)) cond(`(COALESCE(m.parcel, '') <> '' AND m.parcel NOT LIKE '%"weak":true%')`, t.negate);
+        cond(`(COALESCE(m.parcel, '') <> '' AND m.parcel NOT LIKE '%"weak":true%')`, t.negate);
         break;
       case 'filename':
         cond(`EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.filename LIKE ? ESCAPE '\\')`, t.negate, like(v));
         break;
-      case 'is':
-        switch (v.toLowerCase()) {
-          case 'unread':
-            cond('m.is_read = 0', t.negate);
-            break;
-          case 'read':
-            cond('m.is_read = 1', t.negate);
-            break;
-          case 'starred':
-            cond('m.is_starred = 1', t.negate);
-            break;
-          case 'important':
-            cond('m.is_important = 1', t.negate);
-            break;
-          case 'snoozed':
-            cond('m.snoozed_until > ?', t.negate, now);
-            break;
-        }
+      case 'unread':
+        cond('m.is_read = 0', t.negate);
         break;
-      case 'in': {
-        const f = v.toLowerCase();
-        if (f === 'anywhere' || f === 'all') {
-          scoped = true;
-        } else if (FOLDERS.has(f)) {
-          scoped = true;
-          cond('m.folder = ?', t.negate, f);
-        }
+      case 'read':
+        cond('m.is_read = 1', t.negate);
         break;
-      }
+      case 'starred':
+        cond('m.is_starred = 1', t.negate);
+        break;
+      case 'important':
+        cond('m.is_important = 1', t.negate);
+        break;
+      case 'snoozed':
+        cond('m.snoozed_until > ?', t.negate, now);
+        break;
+      case 'anywhere':
+        scoped = true;
+        break;
+      case 'in':
+        scoped = true;
+        cond('m.folder = ?', t.negate, v);
+        break;
       case 'before':
-      case 'after': {
-        const d = parseDate(v);
-        if (d !== null) cond(t.key === 'before' ? 'm.date < ?' : 'm.date >= ?', t.negate, d);
+        cond('m.date < ?', t.negate, n);
         break;
-      }
-      case 'older_than':
-      case 'newer_than': {
-        const ms = parseRelative(v);
-        if (ms !== null) cond(t.key === 'older_than' ? 'm.date < ?' : 'm.date >= ?', t.negate, now - ms);
+      case 'after':
+        cond('m.date >= ?', t.negate, n);
         break;
-      }
       case 'larger':
-      case 'smaller': {
-        const size = parseSize(v);
-        if (size !== null) cond(t.key === 'larger' ? 'm.size > ?' : 'm.size < ?', t.negate, size);
+        cond('m.size > ?', t.negate, n);
         break;
-      }
-      default: {
-        // Unknown "key:value" is treated as text; plain words go to FTS.
-        const text = t.key ? `${t.key}:${v}` : v;
-        const term = ftsTerm(text.replace(/[:]/g, ' '), !text.includes(' '));
+      case 'smaller':
+        cond('m.size < ?', t.negate, n);
+        break;
+      case 'text': {
+        // Plain words go to FTS; a "key:value" the parser didn't know comes as "key value".
+        const term = ftsTerm(v.replace(/[:]/g, ' '), !v.includes(' '));
         if (!term) break;
         if (t.negate) cond('m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)', true, term);
         else positive.push(term);
