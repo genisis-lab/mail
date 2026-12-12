@@ -22,6 +22,8 @@ export type ThreadActionType =
   | 'unsnooze'
   | 'mute'
   | 'unmute'
+  | 'pin'
+  | 'unpin'
   | 'cancelFollowUp'
   | 'merge';
 
@@ -43,6 +45,8 @@ const INVERSE: Partial<Record<string, ThreadActionType | 'unlabel' | 'label'>> =
   snooze: 'unsnooze',
   read: 'unread',
   unread: 'read',
+  pin: 'unpin',
+  unpin: 'pin',
   mute: 'unmute',
   unmute: 'mute',
 };
@@ -61,6 +65,8 @@ const MESSAGES: Partial<Record<string, (n: number) => string>> = {
   unread: (n) => `${plural(n, 'conversation')} marked as unread`,
   mute: (n) => (n === 1 ? 'Conversation muted: new replies skip your inbox' : `${plural(n, 'conversation')} muted`),
   unmute: (n) => `${plural(n, 'conversation')} unmuted`,
+  pin: (n) => `${plural(n, 'conversation')} pinned`,
+  unpin: (n) => `${plural(n, 'conversation')} unpinned`,
   merge: () => 'Conversations merged',
   followUp: () => 'You’ll be reminded if nobody replies',
   cancelFollowUp: () => 'Reminder cancelled',

@@ -2,6 +2,7 @@ import { all, get, getMeta, now, run, setMeta } from './db/index.js';
 import { logger } from './lib/log.js';
 import { getSettings } from './settings.js';
 import { blobEncryptionDue, collectGarbage, continueBlobEncryption } from './mail/blobs.js';
+import { advanceRecurring } from './mail/send.js';
 import { NOT_HELD, processQueue } from './mail/outbound.js';
 import { NOT_ON_HOLD, purgeMessages } from './mail/store.js';
 import { pruneLinks } from './mail/private.js';
@@ -39,6 +40,7 @@ export function runMaintenance() {
   run('DELETE FROM inbound_log WHERE created_at < ?', [ts - 90 * DAY]);
   run('DELETE FROM delivery_log WHERE created_at < ?', [ts - 90 * DAY]);
   run(`DELETE FROM outbox WHERE status IN ('sent','cancelled') AND updated_at < ?`, [ts - 30 * DAY]);
+  run('DELETE FROM send_receipts WHERE removed_at < ?', [ts - 30 * DAY]);
   run('DELETE FROM attachments WHERE message_id IS NULL AND created_at < ?', [ts - DAY]);
   run('DELETE FROM autoreply_log WHERE sent_at < ?', [ts - 30 * DAY]);
   pruneTokens();
@@ -59,6 +61,7 @@ export function runMaintenance() {
  */
 export async function runDueWork(opts: { gc?: boolean } = {}) {
   await processQueue();
+  await advanceRecurring().catch((err) => log.warn('Scheduling the next repeat failed', err));
   wakeSnoozed();
   dueFollowUps();
   continueSearchRebuild();
@@ -92,10 +95,11 @@ export async function runDueWork(opts: { gc?: boolean } = {}) {
 export function nextWakeAt(): number {
   const ts = now();
   const queue = get<{ t: number | null }>(`SELECT MIN(next_attempt_at) AS t FROM outbox WHERE status = 'queued' AND ${NOT_HELD}`)?.t ?? Infinity;
+  const repeat = get("SELECT 1 FROM messages WHERE status = 'sent' AND recurrence IS NOT NULL LIMIT 1") ? ts : Infinity;
   const snooze = get<{ t: number | null }>(`SELECT MIN(snoozed_until) AS t FROM messages WHERE snoozed_until IS NOT NULL`)?.t ?? Infinity;
   const followUp = get<{ t: number | null }>(`SELECT MIN(follow_up_at) AS t FROM threads WHERE follow_up_at IS NOT NULL`)?.t ?? Infinity;
   const maintenance = (lastRun('maintenance') || ts) + HOUR;
   const rebuild = searchRebuildPending() || parcelBackfillPending() || blobEncryptionDue() ? ts : Infinity;
   const alerts = (lastRun('alerts') || ts) + 10 * 60_000;
-  return Math.max(ts + 500, Math.min(queue, snooze, followUp, maintenance, rebuild, alerts, jobsDueAt(), nextBackupAt(ts)));
+  return Math.max(ts + 500, Math.min(queue, repeat, snooze, followUp, maintenance, rebuild, alerts, jobsDueAt(), nextBackupAt(ts)));
 }

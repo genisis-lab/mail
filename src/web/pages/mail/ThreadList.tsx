@@ -3,6 +3,9 @@ import { useLocation, useNavigate, useParams, useSearchParams } from 'react-rout
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
   Archive,
+  AlarmClock,
+  Pin,
+  PinOff,
   ArchiveRestore,
   ChevronDown,
   ChevronLeft,
@@ -32,7 +35,7 @@ import {
 import type { Category, Label, ThreadSummary, View } from '../../../shared/types';
 import { api, qs } from '../../lib/api';
 import { snoozeOptions, useThreadActions, type ThreadAction } from '../../lib/actions';
-import { shortDate, number, relativeTime, searchTerms } from '../../lib/format';
+import { longDate, shortDate, number, relativeTime, searchTerms } from '../../lib/format';
 import { useHotkeys } from '../../lib/hotkeys';
 import { PHONE, useMediaQuery } from '../../lib/media';
 import { useCounters, useLabels, useSession } from '../../lib/session';
@@ -68,6 +71,7 @@ const TITLES: Record<View, string> = {
   important: 'Important',
   sent: 'Sent',
   scheduled: 'Scheduled',
+  waiting: 'Waiting for replies',
   drafts: 'Drafts',
   all: 'All Mail',
   spam: 'Spam',
@@ -80,6 +84,7 @@ const EMPTY: Record<View, { icon: React.ReactNode; title: string; body?: string 
   snoozed: { icon: <Clock className="size-7" />, title: 'Nothing snoozed', body: 'Snooze a conversation to have it return to your inbox later.' },
   important: { icon: <Flag className="size-7" />, title: 'No important messages' },
   sent: { icon: <Send className="size-7" />, title: 'No sent messages', body: 'Messages you send will appear here.' },
+  waiting: { icon: <AlarmClock className="size-7" />, title: 'No pending reminders', body: 'Choose “Remind me if no reply” from the Send menu to track a conversation here.' },
   scheduled: { icon: <CalendarClock className="size-7" />, title: 'Nothing scheduled', body: 'Use “Schedule send” from the Send button.' },
   drafts: { icon: <FileIcon className="size-7" />, title: 'You don’t have any saved drafts', body: 'Saving a draft allows you to keep a message you aren’t ready to send yet.' },
   all: { icon: <Mail className="size-7" />, title: 'No conversations yet' },
@@ -105,7 +110,7 @@ export function ThreadList() {
 
   const view = (params.view as View | undefined) ?? (params.labelId || params.q ? undefined : 'inbox');
   const labelId = params.labelId ? Number(params.labelId) : undefined;
-  const q = params.q ? decodeURIComponent(params.q) : undefined;
+  const q = params.q; // React Router has decoded this once. A literal "%" is valid search text.
   const terms = useMemo(() => (q ? searchTerms(q) : []), [q]);
   const page = Math.max(1, Number(search.get('page') ?? 1));
   const base = location.pathname;
@@ -402,6 +407,10 @@ export function ThreadList() {
                 { label: 'Add star', icon: <Star className="size-4" />, onClick: () => void act({ type: 'star' }) },
                 { label: 'Remove star', onClick: () => void act({ type: 'unstar' }) },
                 { divider: true },
+                threads.filter((t) => selected.has(t.id)).every((t) => t.pinned)
+                  ? { label: 'Unpin from inbox', icon: <PinOff className="size-4" />, onClick: () => void act({ type: 'unpin' }) }
+                  : { label: 'Pin to top of inbox', icon: <Pin className="size-4" />, onClick: () => void act({ type: 'pin' }) },
+                ...(view === 'waiting' ? [{ label: 'Stop waiting for replies', icon: <AlarmClock className="size-4" />, onClick: () => void act({ type: 'cancelFollowUp' }) }] : []),
                 threads.filter((t) => selected.has(t.id)).every((t) => t.muted)
                   ? { label: 'Unmute', icon: <BellRing className="size-4" />, onClick: () => void act({ type: 'unmute' }) }
                   : { label: 'Mute', icon: <BellOff className="size-4" />, onClick: () => void act({ type: 'mute' }) },
@@ -607,7 +616,7 @@ function ThreadRow({
   onOpen: () => void;
   onAction: (a: ThreadAction) => void;
 }) {
-  const recipientsView = view === 'sent' || view === 'drafts' || view === 'scheduled';
+  const recipientsView = view === 'sent' || view === 'drafts' || view === 'scheduled' || view === 'waiting';
   const people = t.participants;
   const names =
     people.length === 0
@@ -690,6 +699,9 @@ function ThreadRow({
         ))}
         {t.status === 'failed' && <span className="shrink-0 rounded bg-[color-mix(in_srgb,var(--danger)_14%,transparent)] px-1.5 text-[11px] leading-[18px] font-medium text-danger">Failed</span>}
         {scheduled && <span className="shrink-0 rounded bg-accent-soft px-1.5 text-[11px] leading-[18px] font-medium text-accent-ink">Scheduled</span>}
+        {t.pinned && <Pin className="size-3.5 shrink-0 fill-current text-accent-ink" aria-label="Pinned" />}
+        {view === 'waiting' && t.followUpAt && <span title={longDate(t.followUpAt)} className="shrink-0 rounded bg-accent-soft px-1.5 text-xs text-accent-ink">Remind {shortDate(t.followUpAt)}</span>}
+        {t.teamLabel && <span className="max-w-28 shrink-0 truncate rounded bg-accent-softer px-1.5 text-xs font-medium text-accent-ink" title={t.teamLabel}>{t.teamLabel}</span>}
         {t.nudge && <NudgeChip sentAt={t.nudge.sentAt} />}
         {t.muted && <BellOff className="size-3.5 shrink-0 text-muted" aria-label="Muted" />}
         {t.code && <CodeChip code={t.code} />}
@@ -723,6 +735,11 @@ function ThreadRow({
           </IconButton>
         ) : (
           <>
+            {view === 'inbox' && (
+              <IconButton size="sm" label={t.pinned ? 'Unpin from inbox' : 'Pin to top of inbox'} onClick={() => onAction({ type: t.pinned ? 'unpin' : 'pin' })}>
+                {t.pinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
+              </IconButton>
+            )}
             {view === 'inbox' && (
               <IconButton size="sm" label="Archive" onClick={() => onAction({ type: 'archive' })}>
                 <Archive className="size-4" />

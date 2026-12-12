@@ -73,6 +73,8 @@ describe('session', () => {
     const shared = (await session()).accounts[`u${created.body.mailbox.id}`].accountCapabilities[WREN];
     expect(shared.features).toContain('images');
     expect(shared.features).toContain('safety');
+    expect(personal).toContain('searchFilters');
+    expect(shared.features).toContain('searchFilters');
     for (const f of ['savedReplies', 'settings', 'vacationContactsOnly']) expect(shared.features).not.toContain(f);
   });
 });
@@ -133,6 +135,41 @@ describe('Email properties', () => {
 });
 
 describe('Email/query conditions', () => {
+  it('applies the same search filters as webmail, including percent, underscore, phrases and exclusions', async () => {
+    const a = await receive({ subject: 'Navy blue jacket' });
+    const b = await receive({ subject: 'Navy and blue jacket' });
+    for (const [mail, suffix, parcel] of [[a, '%_', '{"status":"shipped"}'], [b, 'XY', '{"weak":true}']] as const) {
+      run("UPDATE messages SET delivered_to = ?, parcel = ?, category = 'updates' WHERE id = ?", ['store' + suffix + '@wren.test', parcel, mail.row.id]);
+      run("INSERT INTO attachments (user_id, message_id, filename, content_type, size, blob, created_at) VALUES (?, ?, ?, 'text/plain', 1, 'fake', ?)",
+        [userId, mail.row.id, 'Invoice ' + suffix + '.txt', Date.now()]);
+    }
+    for (const [q, filter] of [
+      ['filename:"invoice %_"', { filename: 'invoice %_' }],
+      ['deliveredto:store%_', { deliveredTo: 'store%_' }],
+      ['has:package category:updates', { hasPackage: true, category: 'updates' }],
+      ['"Navy blue"', { phrase: 'Navy blue' }],
+      ['subject:jacket -has:package', { subject: 'jacket', hasPackage: false }],
+      ['subject:jacket -filename:%_', { operator: 'AND', conditions: [{ subject: 'jacket' }, { operator: 'NOT', conditions: [{ filename: '%_' }] }] }],
+    ] as const) {
+      const ids = (await call('Email/query', { filter })).ids;
+      const web = await h.call('GET', '/api/mail/threads?q=' + encodeURIComponent(q));
+      const expected = q.startsWith('subject:') ? b : a;
+      expect(ids, q).toEqual([expected.jid]);
+      expect(web.body.threads.map((t: { id: number }) => t.id), q).toEqual([expected.row.thread_id]);
+    }
+  });
+
+  it('requires Wren and validates extension conditions', async () => {
+    for (const filter of [{ filename: 'x' }, { deliveredTo: 'me' }, { hasPackage: true }, { phrase: 'blue jacket' }]) {
+      const [r] = await jmap([['Email/query', { accountId: account, filter }, 'c']], USING);
+      expect(r[1].type).toBe('unsupportedFilter');
+    }
+    for (const filter of [{ filename: 1 }, { deliveredTo: false }, { hasPackage: 'true' }, { phrase: '' }]) {
+      const [r] = await jmap([['Email/query', { accountId: account, filter }, 'c']]);
+      expect(r[1].type).toBe('unsupportedFilter');
+    }
+  });
+
   it('filter by category and nudged', async () => {
     const a = await receive({ subject: 'Tab A' });
     const b = await receive({ subject: 'Tab B' });

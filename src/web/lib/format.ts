@@ -1,3 +1,5 @@
+import { searchTokens } from './search';
+
 const DAY = 86_400_000;
 
 export function shortDate(ts: number, now = Date.now()): string {
@@ -63,9 +65,9 @@ export function plural(n: number, word: string, pluralWord = `${word}s`): string
 /** The words a search looks for in subjects and previews: free text, "phrases" and subject:, not other operators or -excluded words. */
 export function searchTerms(q: string): string[] {
   const out: string[] = [];
-  for (const [, minus, key, phrase, word] of q.matchAll(/(-)?(?:([a-z_]+):)?(?:"([^"]*)"|(\S+))/gi)) {
-    const term = (phrase ?? word).trim();
-    if (minus || (key && key.toLowerCase() !== 'subject') || term.length < 2 || term === 'OR') continue;
+  for (const { negate, key, value } of searchTokens(q)) {
+    const term = value.trim();
+    if (negate || (key && key !== 'subject') || term.length < 2 || term === 'OR') continue;
     out.push(term);
   }
   return out;

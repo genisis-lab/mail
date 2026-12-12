@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlarmClock,
   BookmarkPlus,
   CalendarClock,
   CalendarDays,
@@ -35,6 +36,7 @@ import {
   X,
   CloudOff,
   MailMinus,
+  SendHorizontal,
   Package,
   Layers,
 } from 'lucide-react';
@@ -43,6 +45,7 @@ import { openAccount, signOut, useAccounts } from '../lib/accounts';
 import { flushOutbox, queuedSends } from '../lib/outbox';
 import { mailtoMessage, sharedMessage } from '../lib/share';
 import { api } from '../lib/api';
+import { buildSearchQuery, filterFromSearch, searchCategories, searchFields, searchFolders, searchSpans, searchTokens } from '../lib/search';
 import { useHotkeys } from '../lib/hotkeys';
 import { MailboxProvider, useMailbox } from '../lib/mailbox';
 import { useNewMailNotifications, useOtherAccountNotifications, useUnreadTitle } from '../lib/notify';
@@ -61,6 +64,7 @@ import { SettingsPage } from './settings/SettingsPage';
 import { ContactsPage } from './ContactsPage';
 import { CalendarPage } from './CalendarPage';
 import { PackagesPage } from './PackagesPage';
+import { OutboxPage } from './mail/OutboxPage';
 import { SubscriptionsPage } from './SubscriptionsPage';
 
 const NAV: { view: View; label: string; icon: ReactNode; count?: 'inbox' | 'drafts' | 'spam' | 'scheduled' | 'snoozed' | 'starred'; countStyle?: 'bold' | 'muted' }[] = [
@@ -69,6 +73,7 @@ const NAV: { view: View; label: string; icon: ReactNode; count?: 'inbox' | 'draf
   { view: 'snoozed', label: 'Snoozed', icon: <Clock className="size-[18px]" />, count: 'snoozed', countStyle: 'muted' },
   { view: 'important', label: 'Important', icon: <Flag className="size-[18px]" /> },
   { view: 'sent', label: 'Sent', icon: <Send className="size-[18px]" /> },
+  { view: 'waiting', label: 'Waiting for replies', icon: <AlarmClock className="size-[18px]" /> },
   { view: 'scheduled', label: 'Scheduled', icon: <CalendarClock className="size-[18px]" />, count: 'scheduled', countStyle: 'muted' },
   { view: 'drafts', label: 'Drafts', icon: <File className="size-[18px]" />, count: 'drafts', countStyle: 'muted' },
   { view: 'all', label: 'All Mail', icon: <Mails className="size-[18px]" /> },
@@ -78,6 +83,7 @@ const NAV: { view: View; label: string; icon: ReactNode; count?: 'inbox' | 'draf
 
 /** Pages under the folders: the calendar, packages from shipping mail, and the senders of list mail. */
 const PAGES: { to: string; label: string; title: string; icon: ReactNode }[] = [
+  { to: '/outbox', label: 'Outbox', title: 'Outbox', icon: <SendHorizontal className="size-[18px]" /> },
   { to: '/calendar', label: 'Calendar', title: 'Calendar', icon: <CalendarDays className="size-[18px]" /> },
   { to: '/packages', label: 'Packages', title: 'Packages', icon: <Package className="size-[18px]" /> },
   { to: '/subscriptions', label: 'Subscriptions', title: 'Manage subscriptions', icon: <MailMinus className="size-[18px]" /> },
@@ -200,10 +206,12 @@ function MailShell() {
               <Route index element={<Navigate to="/inbox" replace />} />
               <Route path="settings/:tab?" element={<SettingsPage />} />
               <Route path="contacts" element={<ContactsPage />} />
+              <Route path="outbox" element={<OutboxPage />} />
               <Route path="calendar" element={<CalendarPage />} />
               <Route path="packages" element={<PackagesPage />} />
               <Route path="subscriptions" element={<SubscriptionsPage />} />
               <Route path="all-inboxes" element={<AllInboxes />} />
+              <Route path="all-inboxes/:threadId" element={<ThreadView />} />
               <Route path="label/:labelId" element={<ThreadList />} />
               <Route path="label/:labelId/:threadId" element={<ThreadView />} />
               <Route path="search/:q" element={<ThreadList />} />
@@ -237,10 +245,10 @@ function OfflineBar() {
   const qc = useQueryClient();
   const toast = useToast();
   const [online, setOnline] = useState(() => navigator.onLine);
-  const [waiting, setWaiting] = useState(() => queuedSends().filter((q) => q.userId === user.id).length);
+  const [waiting, setWaiting] = useState(() => queuedSends().filter((q) => q.userId === user.id && !q.paused).length);
 
   useEffect(() => {
-    const count = () => setWaiting(queuedSends().filter((q) => q.userId === user.id).length);
+    const count = () => setWaiting(queuedSends().filter((q) => q.userId === user.id && !q.paused).length);
     const flush = () =>
       void flushOutbox(user.id, (message, error) => toast(error ? { message, tone: 'error', duration: 9000 } : message)).then(() => {
         count();
@@ -256,13 +264,15 @@ function OfflineBar() {
     window.addEventListener('online', up);
     window.addEventListener('offline', down);
     window.addEventListener('wren:outbox', count);
+    window.addEventListener('storage', count);
     flush();
     // A connection that came back without an "online" event (flaky networks).
-    const timer = setInterval(() => queuedSends().some((q) => q.userId === user.id) && flush(), 30_000);
+    const timer = setInterval(() => queuedSends().some((q) => q.userId === user.id && !q.paused) && flush(), 30_000);
     return () => {
       window.removeEventListener('online', up);
       window.removeEventListener('offline', down);
       window.removeEventListener('wren:outbox', count);
+      window.removeEventListener('storage', count);
       clearInterval(timer);
     };
   }, [user.id, qc, toast]);
@@ -421,18 +431,33 @@ function MenuRow({ icon, children, onClick }: { icon: ReactNode; children: React
   );
 }
 
+function searchFromPath(pathname: string) {
+  if (!pathname.startsWith('/search/')) return '';
+  const encoded = pathname.split('/')[2] ?? '';
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return encoded;
+  }
+}
+
 function SearchBar() {
   const navigate = useNavigate();
-  const params = useParams();
   const location = useLocation();
-  const current = location.pathname.startsWith('/search/') ? decodeURIComponent(location.pathname.split('/')[2] ?? '') : '';
+  const combined = /^\/all-inboxes(?:\/|$)/.test(location.pathname);
+  const filters = new URLSearchParams(location.search);
+  const current = combined ? filters.get('q') ?? '' : searchFromPath(location.pathname);
   const [q, setQ] = useState(current);
   const [advanced, setAdvanced] = useState(false);
-  useEffect(() => setQ(current), [current, params]);
+  useEffect(() => setQ(current), [current, combined]);
 
   const go = (query: string) => {
     const t = query.trim();
-    if (t) navigate(`/search/${encodeURIComponent(t)}`);
+    if (combined) {
+      if (t) filters.set('q', t);
+      else filters.delete('q');
+      navigate({ pathname: '/all-inboxes', search: filters.toString() });
+    } else if (t) navigate(`/search/${encodeURIComponent(t)}`);
   };
 
   return (
@@ -453,7 +478,7 @@ function SearchBar() {
           value={q}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => e.key === 'Escape' && (e.target as HTMLInputElement).blur()}
-          placeholder="Search mail"
+          placeholder={combined ? 'Search across accounts' : 'Search mail'}
           className="h-full min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-muted"
         />
         {q && (
@@ -462,123 +487,114 @@ function SearchBar() {
             type="button"
             onClick={() => {
               setQ('');
-              if (current) navigate('/inbox');
+              if (combined) go('');
+              else if (current) navigate('/inbox');
             }}
           >
             <X className="size-5" />
           </IconButton>
         )}
-        <IconButton label="Show search options" type="button" className="mr-1" onClick={() => setAdvanced((a) => !a)}>
+        <IconButton label="Show search options" aria-controls="wren-search-options" aria-expanded={advanced} type="button" className="mr-1" onClick={() => setAdvanced((a) => !a)}>
           <SlidersHorizontal className="size-5" />
         </IconButton>
       </form>
-      {advanced && <AdvancedSearch initial={q} onClose={() => setAdvanced(false)} onSearch={(query) => (setAdvanced(false), setQ(query), go(query))} />}
+      {advanced && <AdvancedSearch initial={q} combined={combined} onClose={() => setAdvanced(false)} onSearch={(query) => (setAdvanced(false), setQ(query), go(query))} />}
     </div>
   );
 }
 
-function parseQuery(q: string) {
-  const get = (key: string) => {
-    const m = new RegExp(`(?:^|\\s)${key}:(?:"([^"]*)"|(\\S+))`, 'i').exec(q);
-    return m ? (m[1] ?? m[2]) : '';
-  };
-  const words = q
-    .replace(/(?:^|\s)-?[a-z_]+:(?:"[^"]*"|\S+)/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return { from: get('from'), to: get('to'), subject: get('subject'), in: get('in'), hasAttachment: /has:attachment/i.test(q), words };
-}
-
-function AdvancedSearch({ initial, onClose, onSearch }: { initial: string; onClose: () => void; onSearch: (q: string) => void }) {
-  const init = parseQuery(initial);
-  const [from, setFrom] = useState(init.from);
-  const [to, setTo] = useState(init.to);
-  const [subject, setSubject] = useState(init.subject);
-  const [words, setWords] = useState(init.words);
-  const [without, setWithout] = useState('');
-  const [hasAttachment, setHasAttachment] = useState(init.hasAttachment);
-  const [within, setWithin] = useState('');
-  const [folder, setFolder] = useState(init.in || '');
+function AdvancedSearch({ initial, combined, onClose, onSearch }: { initial: string; combined: boolean; onClose: () => void; onSearch: (q: string) => void }) {
+  const [fields, setFields] = useState(() => searchFields(initial));
   const navigate = useNavigate();
-  const ref = useRef<HTMLDivElement>(null);
+  const { current } = useMailbox();
+  const ref = useRef<HTMLFormElement>(null);
+  const query = buildSearchQuery(fields);
+  const criteria = filterFromSearch(query);
+  const tooMany = searchTokens(query).length > 24;
+  const canCreateFilter = !combined && !current;
 
   useEffect(() => {
-    const fn = (e: MouseEvent) => ref.current && !ref.current.contains(e.target as Node) && onClose();
-    setTimeout(() => document.addEventListener('mousedown', fn), 0);
-    return () => document.removeEventListener('mousedown', fn);
+    const outside = (e: MouseEvent) => {
+      if (e.target instanceof Element && !ref.current?.contains(e.target) && !e.target.closest('[aria-controls="wren-search-options"]')) onClose();
+    };
+    document.addEventListener('mousedown', outside);
+    return () => document.removeEventListener('mousedown', outside);
   }, [onClose]);
 
-  const q = (v: string) => (/\s/.test(v) ? `"${v}"` : v);
-  const build = () =>
-    [
-      from && `from:${q(from)}`,
-      to && `to:${q(to)}`,
-      subject && `subject:${q(subject)}`,
-      words,
-      ...without
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((w) => `-${w}`),
-      hasAttachment && 'has:attachment',
-      within && `newer_than:${within}`,
-      folder && `in:${folder}`,
-    ]
-      .filter(Boolean)
-      .join(' ');
+  const input = (name: 'from' | 'to' | 'subject' | 'words' | 'without' | 'filename' | 'deliveredto' | 'other', label: string) => (
+    <Field label={label}>
+      <Input value={fields[name]} onChange={(e) => setFields({ ...fields, [name]: e.target.value })} />
+    </Field>
+  );
+  const select = (name: 'within' | 'folder' | 'category', label: string, placeholder: string, choices: Record<string, string>) => (
+    <Field label={label}>
+      <Select value={fields[name]} onChange={(e) => setFields({ ...fields, [name]: e.target.value })}>
+        <option value="">{placeholder}</option>
+        {Object.entries(choices).map(([value, title]) => <option key={value} value={value}>{title}</option>)}
+      </Select>
+    </Field>
+  );
 
   return (
-    <div ref={ref} className="animate-pop absolute top-full right-0 left-0 z-40 mt-1 rounded-2xl border border-line bg-panel p-6 shadow-float">
-      <div className="grid grid-cols-[110px_1fr] items-center gap-x-4 gap-y-3 text-sm max-sm:grid-cols-1">
-        <span className="text-muted">From</span>
-        <Input value={from} onChange={(e) => setFrom(e.target.value)} />
-        <span className="text-muted">To</span>
-        <Input value={to} onChange={(e) => setTo(e.target.value)} />
-        <span className="text-muted">Subject</span>
-        <Input value={subject} onChange={(e) => setSubject(e.target.value)} />
-        <span className="text-muted">Has the words</span>
-        <Input value={words} onChange={(e) => setWords(e.target.value)} />
-        <span className="text-muted">Doesn't have</span>
-        <Input value={without} onChange={(e) => setWithout(e.target.value)} />
-        <span className="text-muted">Date within</span>
-        <Select value={within} onChange={(e) => setWithin(e.target.value)}>
-          <option value="">Any time</option>
-          <option value="1d">1 day</option>
-          <option value="7d">1 week</option>
-          <option value="1m">1 month</option>
-          <option value="6m">6 months</option>
-          <option value="1y">1 year</option>
-        </Select>
-        <span className="text-muted">Search</span>
-        <Select value={folder} onChange={(e) => setFolder(e.target.value)}>
-          <option value="">All Mail</option>
-          <option value="inbox">Inbox</option>
-          <option value="sent">Sent</option>
-          <option value="drafts">Drafts</option>
-          <option value="archive">Archived</option>
-          <option value="spam">Spam</option>
-          <option value="trash">Trash</option>
-          <option value="anywhere">Mail & Spam & Trash</option>
-        </Select>
+    <form
+      ref={ref}
+      id="wren-search-options"
+      aria-label="Search options"
+      className="animate-pop absolute top-full right-0 left-0 z-40 mt-1 max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-2xl border border-line bg-panel p-5 shadow-float max-lg:fixed max-lg:inset-x-3 max-lg:top-16 max-lg:mx-auto max-lg:max-w-xl"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!tooMany) onSearch(query);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose();
+      }}
+    >
+      <div className="grid grid-cols-2 gap-x-4 gap-y-2 max-sm:grid-cols-1">
+        {input('from', 'From')}
+        {input('to', 'To')}
+        {input('subject', 'Subject')}
+        {input('deliveredto', 'Delivered to')}
+        {input('words', 'Has the words')}
+        {input('without', "Doesn't have")}
+        {input('filename', 'Attachment filename')}
+        {select('category', 'Category', 'Any category', searchCategories)}
+        {select('within', 'Date within', 'Any time', searchSpans)}
+        {select('folder', 'Search', 'All Mail', searchFolders)}
+        {initial && <div className="col-span-full">{input('other', 'Other search terms')}</div>}
       </div>
-      <div className="mt-3 flex items-center gap-1">
-        <Checkbox checked={hasAttachment} onChange={setHasAttachment} label="Has attachment" />
-        <span className="text-sm">Has attachment</span>
+      <div className="mt-3 flex flex-wrap items-center gap-x-4 text-sm">
+        <label className="flex items-center gap-1">
+          <Checkbox checked={fields.hasAttachment} onChange={(hasAttachment) => setFields({ ...fields, hasAttachment })} label="Has attachment" />
+          Has attachment
+        </label>
+        <label className="flex items-center gap-1">
+          <Checkbox checked={fields.hasPackage} onChange={(hasPackage) => setFields({ ...fields, hasPackage })} label="Has package" />
+          Has package
+        </label>
       </div>
-      <div className="mt-4 flex justify-end gap-2">
-        <Button
-          variant="ghost"
-          onClick={() => {
-            onClose();
-            navigate('/settings/filters', { state: { newFilter: { from, to, subject, hasWords: words, doesNotHave: without, hasAttachment } } });
-          }}
-        >
-          Create filter
-        </Button>
-        <Button variant="primary" onClick={() => onSearch(build())}>
-          Search
-        </Button>
+      {tooMany ? (
+        <p role="alert" className="mt-2 text-sm text-danger">Limit your search to 24 terms.</p>
+      ) : canCreateFilter && !criteria && (
+        <p role="status" className="mt-2 text-sm text-muted">Filters can’t use all these search terms. Use From, To, Subject, a single word or phrase, excluded words and Has attachment.</p>
+      )}
+      <div className="mt-4 flex flex-wrap justify-end gap-2">
+        {canCreateFilter && (
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={tooMany || !criteria}
+            onClick={() => {
+              if (!criteria) return;
+              onClose();
+              navigate('/settings/filters', { state: { newFilter: criteria } });
+            }}
+          >
+            Create filter
+          </Button>
+        )}
+        <Button type="submit" variant="primary" disabled={tooMany}>Search</Button>
       </div>
-    </div>
+    </form>
   );
 }
 

@@ -2,13 +2,13 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { createPortal } from 'react-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router';
-import { CalendarClock, ChevronDown, FileText, Lock, LockKeyhole, Maximize2, Minimize2, Minus, Paperclip, Signature, Trash2, Type, X, Loader2, Image as ImageIcon } from 'lucide-react';
+import { AlarmClock, CalendarClock, ChevronDown, FileText, Lock, LockKeyhole, Maximize2, Minimize2, Minus, Paperclip, Signature, Trash2, Type, X, Loader2, Image as ImageIcon } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import type { Addr, AttachmentInfo, MessageDetail, UserPrefs } from '../../shared/types';
-import { apiFor, getApiMailbox } from '../lib/api';
+import { ApiError, apiFor, getApiMailbox } from '../lib/api';
 import { mentionsAttachment, ownText } from '../lib/attachment-check';
-import { isNetworkError, queueSend } from '../lib/outbox';
-import { fileSize } from '../lib/format';
+import { clearPaused, isNetworkError, newSendId, queueSend, savePaused } from '../lib/outbox';
+import { fileSize, longDate } from '../lib/format';
 import { sanitizeEditorHtml } from '../lib/sanitize';
 import { PHONE_COMPOSE, useMediaQuery } from '../lib/media';
 import { useMailboxes } from '../lib/mailbox';
@@ -18,9 +18,11 @@ import { bytesOf, lookupKeys, useKeyLookup, useUnlock } from './Pgp';
 import { RecipientInput } from './RecipientInput';
 import { RichEditor, type RichEditorHandle } from './RichEditor';
 import { useToast } from './toast';
-import { Button, cx, IconButton, Input, Menu, Modal } from './ui';
+import { Button, cx, IconButton, Input, Menu, Modal, Select } from './ui';
 
 export interface ComposeInit {
+  /** A local message stopped for editing. Keep a recoverable copy until saved or sent. */
+  localId?: string;
   draftId?: number | null;
   from?: string;
   to?: Addr[];
@@ -38,6 +40,7 @@ export interface ComposeInit {
   mailbox?: number | null;
   /** Send as a private link that stops working after this many days (null: a normal message). */
   privateDays?: number | null;
+  followUpAt?: number | null;
   /** Start with PGP encryption on (a reply to encrypted mail). */
   encrypt?: boolean;
   /** Start with PGP signing on. */
@@ -148,6 +151,7 @@ export function draftInit(d: MessageDetail, mailbox: number | null): ComposeInit
     html: d.html ? cidToUrl(d.html, d.attachments) : encrypted ? '' : plainToHtml(signed ?? d.text ?? ''),
     attachments: d.attachments,
     privateDays: d.privateLink?.days ?? null,
+    followUpAt: d.draftFollowUpAt ?? null,
     ...(encrypted && { encryptedBody: d.text! }),
     sign: !!d.pgpSign || signed !== null,
   };
@@ -163,6 +167,9 @@ export function ComposeProvider({ children }: { children: ReactNode }) {
       // A window belongs to the mailbox that was open when it was started.
       const mailbox = init.mailbox !== undefined ? init.mailbox : getApiMailbox();
       setWindows((ws) => {
+        if (init.localId && ws.some((w) => w.localId === init.localId)) {
+          return ws.map((w) => (w.localId === init.localId ? { ...w, minimized: false } : w));
+        }
         if (init.draftId && ws.some((w) => w.draftId === init.draftId)) {
           return ws.map((w) => (w.draftId === init.draftId ? { ...w, minimized: false } : w));
         }
@@ -334,6 +341,8 @@ export function ComposeForm({
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [toolbar, setToolbar] = useState(true);
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [followUpAt, setFollowUpAt] = useState<number | null>(init.followUpAt ?? null);
+  const [reminderOpen, setReminderOpen] = useState(false);
   const [privateDays, setPrivateDays] = useState<number | null>(init.privateDays ?? null);
   const editor = useRef<RichEditorHandle>(null);
   const html = useRef(init.html ?? '');
@@ -369,9 +378,10 @@ export function ComposeForm({
       replyToId: init.replyToId ?? null,
       forwardOfId: init.forwardOfId ?? null,
       privateDays,
+      followUpAt,
       pgpSign: sign,
     }),
-    [from, to, cc, bcc, subject, attachments, init.replyToId, init.forwardOfId, privateDays, sign],
+    [from, to, cc, bcc, subject, attachments, init.replyToId, init.forwardOfId, privateDays, followUpAt, sign],
   );
 
   /** What a draft saves. Encrypting: the body only as ciphertext for your own key (still locked: as it was). */
@@ -395,9 +405,14 @@ export function ComposeForm({
     const run = (async () => {
       try {
         const p = await draftPayload();
+        if (init.localId && !navigator.onLine && savePaused(init.localId, p, attachments)) {
+          setSaveState('idle');
+          return draftId.current;
+        }
         const r = draftId.current
           ? await api.put<{ id: number; attachments: AttachmentInfo[] }>(`/api/compose/drafts/${draftId.current}`, p)
           : await api.post<{ id: number; attachments: AttachmentInfo[] }>('/api/compose/drafts', p);
+        if (init.localId) clearPaused(init.localId);
         draftId.current = r.id;
         // Attachments copied from a forwarded message get new ids.
         if (r.attachments.length !== attachments.length || r.attachments.some((a, i) => a.id !== attachments[i]?.id)) {
@@ -420,7 +435,7 @@ export function ComposeForm({
     })();
     saving.current = run;
     return run;
-  }, [draftPayload, attachments, qc, toast, api]);
+  }, [draftPayload, attachments, qc, toast, api, init.localId]);
   // Closing saves with what's on screen then, not what it was when the form opened.
   const saveRef = useRef(save);
   saveRef.current = save;
@@ -482,7 +497,7 @@ export function ComposeForm({
     if (others.length) void upload(others);
   };
 
-  const send = async (sendAt: number | null = null) => {
+  const send = async (sendAt: number | null = null, repeat = '') => {
     if (closed.current) return;
     if (readOnly) {
       toast({ message: `You can read ${box!.address}, but not send from it`, tone: 'error' });
@@ -490,6 +505,10 @@ export function ComposeForm({
     }
     if (!to.length && !cc.length && !bcc.length) {
       toast({ message: 'Add at least one recipient', tone: 'error' });
+      return;
+    }
+    if (followUpAt !== null && followUpAt <= (sendAt ?? Date.now())) {
+      toast({ message: 'Choose a reminder after the message will be sent', tone: 'error' });
       return;
     }
     if (!subject.trim() && !window.confirm('Send this message without a subject?')) return;
@@ -515,9 +534,22 @@ export function ComposeForm({
       return;
     }
     if (!message) return setSending(false);
+    const clientSendId = newSendId();
+    if (repeat) message.recurrence = { frequency: repeat, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
     // Offline: keep it on this device and send it when the connection is back.
     const queueIt = () => {
-      queueSend({ userId: user.id, mailbox: mailboxId, subject, payload: { ...message, draftId: draftId.current, sendAt } });
+      if (repeat) {
+        toast({ message: 'Couldn’t confirm the repeating send. Check Scheduled when back online before trying again.', tone: 'error' });
+        return;
+      }
+      const queued = queueSend({
+        userId: user.id, mailbox: mailboxId, subject, files: encrypt ? undefined : attachments,
+        payload: { ...message, clientSendId, draftId: draftId.current, sendAt },
+      }, init.localId);
+      if (!queued) {
+        toast({ message: 'Couldn’t save this message in Outbox. Keep it open and try again when online.', tone: 'error', duration: 9000 });
+        return;
+      }
       closed.current = true;
       onClose();
       toast('You’re offline. It’ll be sent as soon as you’re back online.');
@@ -528,7 +560,18 @@ export function ComposeForm({
     }
     try {
       if (saving.current) await saving.current.catch(() => {});
-      const r = await api.post<{ id: number; sendAt: number; undoUntil: number | null }>('/api/compose/send', { ...message, draftId: draftId.current, sendAt });
+      const submit = (confirmTeamReply = false) =>
+        api.post<{ id: number; sendAt: number; undoUntil: number | null }>('/api/compose/send', { ...message, clientSendId, confirmTeamReply, draftId: draftId.current, sendAt });
+      const r = await submit().catch((err) => {
+        if (!(err instanceof ApiError) || err.code !== 'team_reply' || !err.draftId) throw err;
+        draftId.current = err.draftId;
+        qc.invalidateQueries({ queryKey: ['threads'] });
+        qc.invalidateQueries({ queryKey: ['counters'] });
+        return window.confirm(`${err.message}\n\nSend your reply anyway?`) ? submit(true) : null;
+      });
+      if (!r) return;
+      if (init.localId) clearPaused(init.localId);
+      qc.invalidateQueries({ queryKey: ['outbox'] });
       closed.current = true;
       onClose();
       qc.invalidateQueries({ queryKey: ['threads'] });
@@ -547,7 +590,7 @@ export function ComposeForm({
         }
       };
       if (sendAt) {
-        toast({ message: `Send scheduled for ${new Date(sendAt).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`, action: { label: 'Undo', onClick: undo } });
+        toast({ message: `${repeat ? 'Repeats ' + repeat + ' from' : 'Send scheduled for'} ${new Date(sendAt).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`, action: { label: 'Undo', onClick: undo } });
       } else {
         const view = { label: 'View message', onClick: () => navigate(`/sent`) };
         const refresh = (after: number) =>
@@ -729,6 +772,7 @@ export function ComposeForm({
       qc.invalidateQueries({ queryKey: ['threads'] });
       qc.invalidateQueries({ queryKey: ['counters'] });
     }
+    if (init.localId) clearPaused(init.localId);
     onClose();
     toast('Draft discarded');
   };
@@ -925,6 +969,17 @@ export function ComposeForm({
           )}
         </div>
 
+        {followUpAt !== null && (
+          <div className="flex shrink-0 items-center gap-2 rounded-lg bg-accent-softer px-3 py-1.5 text-[13px]">
+            <AlarmClock className="size-4 shrink-0 text-accent-ink" aria-hidden />
+            <button type="button" className="min-w-0 flex-1 text-left hover:underline" onClick={() => setReminderOpen(true)}>
+              Remind me if no reply by {longDate(followUpAt)}
+            </button>
+            <IconButton size="sm" label="Remove reminder" onClick={() => { setFollowUpAt(null); markDirty(); }}>
+              <X className="size-4" />
+            </IconButton>
+          </div>
+        )}
         {privateDays !== null && (
           <div className={cx('shrink-0', variant === 'window' ? 'px-3' : '')}>
             <div className="flex flex-wrap items-center gap-2 rounded-lg bg-accent-softer px-3 py-1.5 text-[13px]">
@@ -978,7 +1033,10 @@ export function ComposeForm({
                 <ChevronDown className="size-4" />
               </button>
             )}
-            items={[{ label: 'Schedule send', icon: <CalendarClock className="size-4" />, onClick: () => setScheduleOpen(true) }]}
+            items={[
+              { label: 'Schedule send', icon: <CalendarClock className="size-4" />, onClick: () => setScheduleOpen(true) },
+              { label: followUpAt ? 'Change reminder' : 'Remind me if no reply', icon: <AlarmClock className="size-4" />, onClick: () => setReminderOpen(true) },
+            ]}
           />
         </div>
         <IconButton size="sm" label="Formatting options" active={toolbar} onClick={() => setToolbar((t) => !t)}>
@@ -1028,11 +1086,22 @@ export function ComposeForm({
       </div>
 
       <ScheduleModal
-        open={scheduleOpen}
-        onClose={() => setScheduleOpen(false)}
+        open={reminderOpen}
+        title="Remind me if no reply by"
+        onClose={() => setReminderOpen(false)}
         onPick={(t) => {
+          setReminderOpen(false);
+          setFollowUpAt(t);
+          markDirty();
+        }}
+      />
+      <ScheduleModal
+        open={scheduleOpen}
+        allowRepeat={!mailboxId && !encrypt && !sign && !privateDays && !followUpAt}
+        onClose={() => setScheduleOpen(false)}
+        onPick={(t, repeat) => {
           setScheduleOpen(false);
-          void send(t);
+          void send(t, repeat);
         }}
       />
       {dialog}
@@ -1050,7 +1119,16 @@ function at(daysAhead: number, hour: number, weekday?: number): Date {
   return d;
 }
 
-export function ScheduleModal({ open, onClose, onPick, title = 'Schedule send' }: { open: boolean; onClose: () => void; onPick: (ts: number) => void; title?: string }) {
+export function ScheduleModal({ open, onClose, onPick, title = 'Schedule send', allowRepeat = false }: {
+  open: boolean;
+  onClose: () => void;
+  onPick: (ts: number, repeat?: string) => void;
+  title?: string;
+  allowRepeat?: boolean;
+}) {
+  const [repeat, setRepeat] = useState('');
+  useEffect(() => { if (!open) setRepeat(''); }, [open]);
+  const choose = (ts: number) => onPick(ts, allowRepeat ? repeat : '');
   const [custom, setCustom] = useState('');
   const presets = [
     { label: 'Tomorrow morning', date: at(1, 8) },
@@ -1059,9 +1137,28 @@ export function ScheduleModal({ open, onClose, onPick, title = 'Schedule send' }
   ];
   return (
     <Modal open={open} onClose={onClose} title={title} width="max-w-sm">
+      {allowRepeat && (
+        <div className="mb-3 border-b border-line pb-3">
+          <label className="flex items-center gap-3 text-sm font-medium">
+            Repeat
+            <Select value={repeat} onChange={(e) => setRepeat(e.target.value)}>
+              <option value="">Never</option>
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="monthly">Monthly</option>
+            </Select>
+          </label>
+          {repeat && (
+            <p className="mt-2 text-xs text-muted">
+              Choose the first send below. Repeats {repeat} at this time ({Intl.DateTimeFormat().resolvedOptions().timeZone}) until stopped in Scheduled.
+              {repeat === 'monthly' && ' Shorter months use the last day.'}
+            </p>
+          )}
+        </div>
+      )}
       <div className="-mx-2 flex flex-col">
         {presets.map((p) => (
-          <button key={p.label} onClick={() => onPick(p.date.getTime())} className="flex items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm hover:bg-hover">
+          <button key={p.label} onClick={() => choose(p.date.getTime())} className="flex items-center justify-between rounded-lg px-3 py-2.5 text-left text-sm hover:bg-hover">
             <span>{p.label}</span>
             <span className="text-muted">{p.date.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>
           </button>
@@ -1074,7 +1171,7 @@ export function ScheduleModal({ open, onClose, onPick, title = 'Schedule send' }
           <Button
             variant="primary"
             disabled={!custom || new Date(custom).getTime() < Date.now() + 60_000}
-            onClick={() => onPick(new Date(custom).getTime())}
+            onClick={() => choose(new Date(custom).getTime())}
           >
             Save
           </Button>

@@ -1,11 +1,12 @@
 import type { Addr } from '../../shared/types.js';
-import { all, get, insert, now, run } from '../db/index.js';
+import { all, get, insert, now, run, tx } from '../db/index.js';
 import { decryptJson } from '../lib/crypto.js';
 import { domainOf, normalizeEmail, parseAddresses } from '../lib/addr.js';
 import { logger } from '../lib/log.js';
 import { getSettings } from '../settings.js';
 import { getProviderDef } from '../providers/registry.js';
 import { ProviderError, type OutboundEmail, type ProviderContext } from '../providers/types.js';
+import { getUser, identities } from '../services/users.js';
 import { isHostedDomain } from '../services/routing.js';
 import { getBlob } from './blobs.js';
 import { getHeader, parseMail } from './parse.js';
@@ -226,6 +227,14 @@ async function deliver(job: OutboxRow) {
   const local = settings['mail.localDelivery'] && job.kind !== 'test' ? recipients.filter((r) => isHostedDomain(domainOf(r))) : [];
   let external = recipients.filter((r) => !local.includes(r));
   const failures: { rcpt: string; reason: string }[] = [];
+  // An unattended repeat must not use an identity that was disabled since it was scheduled.
+  if (job.user_id && job.message_id && get('SELECT 1 FROM messages WHERE id = ? AND recurrence IS NOT NULL', [job.message_id])) {
+    const user = getUser(job.user_id);
+    if (user?.status !== 'active' || !identities(job.user_id).some((i) => i.address.toLowerCase() === job.mail_from.toLowerCase())) {
+      const reason = 'Repeating send stopped because the sending account or address is no longer available';
+      return finish(job, recipients.map((rcpt) => ({ rcpt, reason })), null, null, true);
+    }
+  }
   // Addresses that hard-bounced or reported spam aren't mailed again (round-trip tests excepted).
   if (job.kind !== 'test') {
     for (const r of external) {
@@ -354,14 +363,27 @@ export async function processQueue(limit = 20): Promise<number> {
           } catch (err) {
             log.error(`Outbox job ${job.id} crashed`, err);
             const attempts = job.attempts + 1;
-            run(`UPDATE outbox SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?`, [
-              attempts >= getSettings()['mail.maxRetries'] ? 'failed' : 'queued',
-              attempts,
-              now() + backoffMs(attempts),
-              (err as Error).message,
-              now(),
-              job.id,
-            ]);
+            const status = attempts >= getSettings()['mail.maxRetries'] ? 'failed' : 'queued';
+            const error = (err instanceof Error ? err.message : String(err)).slice(0, 2000);
+            const recorded = tx(() => {
+              // A later step (e.g. creating a bounce notice) can throw after delivery is already final.
+              const changed = run(`UPDATE outbox SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ?
+                WHERE id = ? AND status = 'sending'`, [status, attempts, now() + backoffMs(attempts), error, now(), job.id]);
+              if (!changed.changes) return false;
+              if (job.message_id) {
+                run(`UPDATE messages SET status = ?, last_error = ?, is_scheduled = CASE WHEN ? = 'failed' THEN 0 ELSE is_scheduled END WHERE id = ?`,
+                  [status, status === 'failed' ? error : `Retrying: ${error}`, status, job.message_id]);
+              }
+              return true;
+            });
+            // A broken job (including unreadable recipients) must not strand the rest of this batch.
+            if (recorded) {
+              try {
+                logDelivery(job, status === 'failed' ? 'failed' : 'deferred', job.provider_id, JSON.parse(job.recipients), error);
+              } catch (logError) {
+                log.warn(`Could not log delivery for outbox job ${job.id}`, logError);
+              }
+            }
           }
           processed++;
         }),
@@ -380,21 +402,31 @@ export function recoverQueue() {
 }
 
 /** Cancel a queued (scheduled / undo-able) send. Returns true if it was still cancellable. */
-export function cancelOutbox(messageId: number): boolean {
-  const r = run(`UPDATE outbox SET status = 'cancelled', updated_at = ? WHERE message_id = ? AND status = 'queued'`, [now(), messageId]);
+export function cancelOutbox(messageId: number, jobId?: number): boolean {
+  const r = run(`UPDATE outbox SET status = 'cancelled', cancelled_by = 'sender', updated_at = ?
+    WHERE message_id = ? AND status = 'queued' AND id = COALESCE(?, id)`, [now(), messageId, jobId]);
   return r.changes > 0;
 }
 
-export function retryOutbox(outboxId: number): boolean {
-  const job = get<OutboxRow>('SELECT * FROM outbox WHERE id = ?', [outboxId]);
-  if (!job || !['failed', 'cancelled'].includes(job.status)) return false;
+/** Shared by the admin queue, delivery details and the retry itself (outbox alias o).
+ * Undo restores an editable draft. The cancelled job still has the old raw email and recipients,
+ * even if the sender has since submitted a new version of the same draft. */
+export const CAN_RETRY = `(o.status = 'failed' OR (o.status = 'cancelled' AND o.cancelled_by = 'admin'))
+  AND (o.message_id IS NULL OR (
+    EXISTS (SELECT 1 FROM messages m WHERE m.id = o.message_id AND m.folder <> 'drafts')
+    AND NOT EXISTS (SELECT 1 FROM outbox newer WHERE newer.message_id = o.message_id AND newer.id > o.id)
+  ))`;
+
+export function retryOutbox(outboxId: number, asAdmin = false): boolean {
+  const job = get<OutboxRow>(`SELECT o.* FROM outbox o WHERE o.id = ? AND ${CAN_RETRY}`, [outboxId]);
+  if (!job || (!asAdmin && job.status !== 'failed')) return false;
   // Re-derive recipients from the stored message if the job already consumed them.
   let recipients: string[] = JSON.parse(job.recipients);
   if (!recipients.length && job.message_id) {
     const m = get<{ to_json: string; cc_json: string; bcc_json: string }>('SELECT to_json, cc_json, bcc_json FROM messages WHERE id = ?', [job.message_id]);
     if (m) recipients = [...JSON.parse(m.to_json), ...JSON.parse(m.cc_json), ...JSON.parse(m.bcc_json)].map((a: Addr) => a.address);
   }
-  run(`UPDATE outbox SET status = 'queued', recipients = ?, next_attempt_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`, [
+  run(`UPDATE outbox SET status = 'queued', cancelled_by = NULL, recipients = ?, next_attempt_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`, [
     JSON.stringify(recipients),
     now(),
     now(),

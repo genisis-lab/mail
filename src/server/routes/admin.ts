@@ -22,7 +22,7 @@ import { ProviderError } from '../providers/types.js';
 import { blobEncryptionStatus, blobStoreSize, putBlob } from '../mail/blobs.js';
 import { buildMime } from '../mail/compose.js';
 import { FOOTER_MAX } from '../mail/footer.js';
-import { enqueue, loadProvider, processQueue, providerContext, retryOutbox, toOutboundEmail } from '../mail/outbound.js';
+import { CAN_RETRY, enqueue, loadProvider, processQueue, providerContext, retryOutbox, toOutboundEmail } from '../mail/outbound.js';
 import { body, clientIp, intParam, rateLimit, type AppEnv } from '../http/context.js';
 import { ipInList, parseIpList } from '../lib/ip.js';
 import { signInSummary } from '../services/sign-ins.js';
@@ -778,23 +778,26 @@ adminRoutes.get('/outbox', (c) => {
   }
   const rows = all<any>(
     `SELECT o.id, o.kind, o.message_id, o.mail_from, o.recipients, o.subject, o.status, o.attempts, o.next_attempt_at, o.last_error,
-            o.provider_message_id, o.created_at, o.updated_at, p.name AS provider_name, u.email AS user_email
+            o.provider_message_id, o.created_at, o.updated_at, p.name AS provider_name, u.email AS user_email,
+            o.cancelled_by, (${CAN_RETRY}) AS canRetry
        FROM outbox o LEFT JOIN providers p ON p.id = o.provider_id LEFT JOIN users u ON u.id = o.user_id
        ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY o.id DESC LIMIT 300`,
     params,
   );
-  return c.json({ items: rows.map((r) => ({ ...r, recipients: JSON.parse(r.recipients) })) });
+  return c.json({ items: rows.map((r) => ({ ...r, canRetry: !!r.canRetry, recipients: JSON.parse(r.recipients) })) });
 });
 
 adminRoutes.post('/outbox/:id/retry', (c) => {
-  if (!retryOutbox(intParam(c, 'id'))) throw badRequest('Only failed or cancelled items can be retried');
+  const id = intParam(c, 'id');
+  if (!retryOutbox(id, true)) throw badRequest('This delivery cannot be retried');
+  act(c, 'admin.outbox_retried', String(id));
   void processQueue();
   return c.json({ ok: true });
 });
 
 adminRoutes.post('/outbox/:id/cancel', (c) => {
   const id = intParam(c, 'id');
-  const r = run(`UPDATE outbox SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'queued'`, [now(), id]);
+  const r = run(`UPDATE outbox SET status = 'cancelled', cancelled_by = 'admin', updated_at = ? WHERE id = ? AND status = 'queued'`, [now(), id]);
   if (!r.changes) throw badRequest('Only queued items can be cancelled');
   const job = get<{ message_id: number | null }>('SELECT message_id FROM outbox WHERE id = ?', [id]);
   if (job?.message_id) run(`UPDATE messages SET status = 'cancelled', last_error = 'Cancelled by administrator' WHERE id = ?`, [job.message_id]);

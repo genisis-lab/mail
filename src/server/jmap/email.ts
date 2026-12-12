@@ -11,13 +11,14 @@ import { all, get, IN_LIST, listParam, now, run, tx } from '../db/index.js';
 import { escapeHtml, newMessageId, textToHtml } from '../mail/compose.js';
 import { loadBody } from '../mail/body.js';
 import { cancelOutbox } from '../mail/outbound.js';
-import { ftsTerm } from '../mail/search.js';
+import { ftsTerm, like, searchSql } from '../mail/search.js';
 import { saveDraft } from '../mail/send.js';
 import { HOLD_MESSAGE, onLegalHold, purgeMessages } from '../mail/store.js';
 import { rememberSenders } from '../mail/sender-verdicts.js';
 import { cleanMessageId, formatAddr, normalizeEmail } from '../lib/addr.js';
-import { PRIVATE_LINK, spoofed } from '../mail/threads.js';
+import { PRIVATE_LINK, spoofed, WAITING } from '../mail/threads.js';
 import { proxyOn, signedImages, IMAGE_PATH, normalizeImageUrl } from '../services/image-proxy.js';
+import { TEAM_LABEL } from '../services/team.js';
 import { inviteFor } from '../services/calendar.js';
 import { importRaw, QuotaExceeded } from '../services/mail-import.js';
 import { rawMessage, readBlob } from './blobs.js';
@@ -31,7 +32,7 @@ import { applyPatch, CAP, checkSetSize, getIds, getProperties, isObject, method,
 // ── Rows ────────────────────────────────────────────────────────────────────
 
 /** The thread's mute and follow-up, a teammate who sent it and its private link ride along for Wren's extra properties. */
-const ROW_COLS = `m.*, t.created_at AS thread_created_at, t.muted AS thread_muted, t.follow_up_at AS thread_follow_up_at,
+const ROW_COLS = `m.*, ${TEAM_LABEL} AS team_label, t.created_at AS thread_created_at, t.muted AS thread_muted, t.pinned AS thread_pinned, t.follow_up_at AS thread_follow_up_at,
   (SELECT sb.name FROM users sb WHERE sb.id = m.sent_by) AS sent_by_name, (SELECT sb.email FROM users sb WHERE sb.id = m.sent_by) AS sent_by_email, ${PRIVATE_LINK}`;
 
 interface LabelRef {
@@ -277,7 +278,7 @@ async function invite(userId: number, messageId: number) {
 }
 
 /** Wren's read-only message details (CAP.wren), as the web app's message view shows them. */
-const WREN_DETAIL_PROPS = ['images', 'category', 'muted', 'followUpAt', 'nudged', 'code', 'spoofWarning', 'authResults', 'spamScore', 'deliveredTo', 'sentBy', 'privateLink'];
+const WREN_DETAIL_PROPS = ['teamLabel', 'images', 'category', 'muted', 'pinned', 'draftFollowUpAt', 'followUpAt', 'nudged', 'code', 'spoofWarning', 'authResults', 'spamScore', 'deliveredTo', 'sentBy', 'privateLink'];
 
 /** Wren's extra Email properties for one row; null (or false) where there is nothing. */
 function wrenDetails(r: any, props: Set<string>, base: string): Record<string, unknown> {
@@ -292,6 +293,9 @@ function wrenDetails(r: any, props: Set<string>, base: string): Record<string, u
   });
   set('category', () => r.category ?? 'primary');
   set('muted', () => !!r.thread_muted);
+  set('teamLabel', () => r.team_label ?? null);
+  set('pinned', () => !!r.thread_pinned);
+  set('draftFollowUpAt', () => (r.draft_follow_up_at ? utcDate(r.draft_follow_up_at) : null));
   set('followUpAt', () => (r.thread_follow_up_at ? utcDate(r.thread_follow_up_at) : null));
   set('nudged', () => r.nudged_at !== null && r.nudged_at !== undefined);
   set('code', () => (r.direction === 'in' ? (r.otp ?? null) : null));
@@ -373,7 +377,6 @@ method('Thread/changes', CAP.mail, (args, ctx) => ({ accountId: ctx.accountId, .
 
 // ── Email/query ─────────────────────────────────────────────────────────────
 
-const like = (s: string) => `%${String(s).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 const KEYWORD_RE = /^[\x21-\x7e]{1,255}$/;
 const BAD_KEYWORD = /[(){\]%*"\\]/;
 
@@ -509,6 +512,27 @@ function conditionSql(userId: number, f: Record<string, unknown>, params: unknow
         }
         break;
       }
+      case 'filename':
+      case 'deliveredTo':
+        if (!wren || typeof v !== 'string') throw new MethodError('unsupportedFilter', `Unsupported filter ${k}`);
+        params.push(like(v));
+        parts.push(searchSql[k]);
+        break;
+      case 'hasPackage':
+        if (!wren || typeof v !== 'boolean') throw new MethodError('unsupportedFilter', 'Unsupported filter hasPackage');
+        parts.push(v ? searchSql.hasPackage : `NOT (${searchSql.hasPackage})`);
+        break;
+      case 'phrase': {
+        // JMAP text splits on spaces. A quoted search must keep these words together.
+        if (!wren || typeof v !== 'string' || !v.trim()) throw new MethodError('unsupportedFilter', 'Unsupported filter phrase');
+        params.push(ftsTerm(v.replace(/:/g, ' '), false));
+        parts.push('m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)');
+        break;
+      }
+      case 'waiting':
+        if (!wren || typeof v !== 'boolean') throw new MethodError('unsupportedFilter', 'waiting is true or false with Wren’s capability');
+        parts.push(v ? WAITING : `NOT (${WAITING})`);
+        break;
       case 'category':
       case 'nudged':
         // Wren's inbox tabs and nudged sent mail (CAP.wren).
@@ -545,7 +569,7 @@ export function filterSql(userId: number, filter: unknown, params: unknown[], wr
   return conditionSql(userId, filter, params, wren);
 }
 
-function sortSql(sort: unknown, params: unknown[]): { exprs: string[]; dirs: string[] } {
+function sortSql(sort: unknown, params: unknown[], wren: boolean): { exprs: string[]; dirs: string[] } {
   const list = Array.isArray(sort) && sort.length ? sort : [{ property: 'receivedAt', isAscending: false }];
   const exprs: string[] = [];
   const dirs: string[] = [];
@@ -553,6 +577,13 @@ function sortSql(sort: unknown, params: unknown[]): { exprs: string[]; dirs: str
     if (!isObject(c)) throw new MethodError('invalidArguments', 'A comparator is an object');
     let expr: string;
     switch (c.property) {
+      case 'pinned':
+      case 'followUpAt':
+        if (!wren) throw new MethodError('unsupportedSort', 'This sort needs Wren’s capability');
+        expr = c.property === 'pinned'
+          ? '(SELECT pinned FROM threads WHERE id = m.thread_id)'
+          : '(SELECT follow_up_at FROM threads WHERE id = m.thread_id)';
+        break;
       case 'receivedAt':
       case 'sentAt':
         expr = 'm.date';
@@ -584,7 +615,7 @@ function sortSql(sort: unknown, params: unknown[]): { exprs: string[]; dirs: str
 /** SQL for the ordered ids of a query (the caller adds LIMIT/OFFSET). */
 function querySql(userId: number, args: Record<string, any>, wren: boolean): { sql: string; params: unknown[]; countSql: string } {
   const params: unknown[] = [];
-  const sort = sortSql(args.sort, params);
+  const sort = sortSql(args.sort, params, wren);
   // Sort parameters come first (they're in the SELECT list), then the user id, then the filter's.
   const sortParams = params.splice(0);
   const where = filterSql(userId, args.filter, params, wren);
@@ -801,7 +832,18 @@ function bodyInput(userId: number, obj: Record<string, any>): BodyInput {
   return { html, text, attachments };
 }
 
+/** A draft may retain a reminder while it is edited, including after undo send. */
+export function reminderDate(ctx: JmapContext, value: unknown, property: string): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (ctx.using.has(CAP.wren)) {
+    if (value === null) return null;
+    if (typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value) && Date.parse(value) > 0) return Date.parse(value);
+  }
+  throw new SetError('invalidProperties', `${property} is a UTC date with Wren’s capability`, { properties: [property] });
+}
+
 const CREATE_PROPS = new Set([
+  'draftFollowUpAt',
   'mailboxIds', 'keywords', 'from', 'sender', 'to', 'cc', 'bcc', 'replyTo', 'subject', 'sentAt', 'receivedAt', 'messageId', 'inReplyTo', 'references',
   'textBody', 'htmlBody', 'bodyStructure', 'bodyValues', 'attachments',
 ]);
@@ -811,6 +853,7 @@ async function createDraft(ctx: JmapContext, obj: Record<string, any>): Promise<
   const userId = ctx.user.id;
   const bad = Object.keys(obj).filter((k) => !CREATE_PROPS.has(k) && !k.startsWith('header:'));
   if (bad.length) throw new SetError('invalidProperties', `Can't set ${bad.join(', ')}`, { properties: bad });
+  const followUpAt = reminderDate(ctx, obj.draftFollowUpAt, 'draftFollowUpAt');
   const where = placement(userId, ctx, obj.mailboxIds);
   if (where.folder !== 'drafts') throw new SetError('invalidProperties', 'Only drafts can be created; import other mail with Email/import', { properties: ['mailboxIds'] });
   const kw = obj.keywords === undefined ? new Set(['$draft', '$seen']) : keywordSet(obj.keywords);
@@ -825,6 +868,7 @@ async function createDraft(ctx: JmapContext, obj: Record<string, any>): Promise<
 
   const id = await saveDraft(userId, {
     from,
+    followUpAt,
     to: obj.to ?? [],
     cc: obj.cc ?? [],
     bcc: obj.bcc ?? [],
@@ -960,7 +1004,7 @@ method('Email/import', CAP.mail, async (args, ctx) => {
 function filterWords(filter: unknown, out: string[] = []): string[] {
   if (!isObject(filter)) return out;
   if (Array.isArray(filter.conditions) && filter.operator !== 'NOT') for (const c of filter.conditions) filterWords(c, out);
-  for (const k of ['text', 'subject', 'body']) if (typeof filter[k] === 'string') out.push(...(filter[k] as string).split(/\s+/).filter((w) => w.length > 1));
+  for (const k of ['text', 'subject', 'body', 'phrase']) if (typeof filter[k] === 'string') out.push(...(filter[k] as string).split(/\s+/).filter((w) => w.length > 1));
   return out;
 }
 

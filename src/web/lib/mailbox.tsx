@@ -4,7 +4,7 @@
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useNavigate } from 'react-router';
+import { useLocation, useNavigate } from 'react-router';
 import { api, setApiMailbox } from './api';
 import { useSession } from './session';
 
@@ -27,7 +27,7 @@ interface MailboxValue {
 const KEY = 'wren.mailbox';
 const keyFor = (account: number) => `${KEY}.${account}`;
 /** Cached queries whose content depends on the mailbox. */
-const MAIL_QUERIES = new Set(['threads', 'thread', 'counters', 'labels', 'calendar']);
+const MAIL_QUERIES = new Set(['outbox', 'threads', 'thread', 'counters', 'labels', 'calendar']);
 
 const Ctx = createContext<MailboxValue>({ current: null, mailboxes: [], switchTo: () => {} });
 
@@ -65,12 +65,13 @@ export function MailboxProvider({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const { user } = useSession();
   const list = useMailboxes();
+  const combined = /^\/all-inboxes(?:\/|$)/.test(useLocation().pathname);
   const [id, setId] = useState<number | null>(() => stored(user.id));
   // Set before children render, so their first requests already go to the right mailbox.
   setApiMailbox(id);
 
   const switchTo = useCallback(
-    (next: number | null) => {
+    (next: number | null, openInbox = true) => {
       if (next === id) return;
       void qc.cancelQueries({ predicate: (q) => MAIL_QUERIES.has(String(q.queryKey[0])) });
       setApiMailbox(next);
@@ -82,10 +83,16 @@ export function MailboxProvider({ children }: { children: ReactNode }) {
       } catch {
         /* private mode */
       }
-      navigate('/inbox');
+      if (openInbox) navigate('/inbox');
     },
     [id, qc, navigate, user.id],
   );
+
+  // All Inboxes links always open a personal thread, even in a tab previously
+  // looking at a shared mailbox. Switch before a reader can issue a request.
+  useEffect(() => {
+    if (combined && id) switchTo(null, false);
+  }, [combined, id, switchTo]);
 
   // Removed from a shared mailbox (or it was deleted): go back to their own.
   useEffect(() => {
@@ -93,6 +100,7 @@ export function MailboxProvider({ children }: { children: ReactNode }) {
   }, [id, list.data, switchTo]);
 
   const value = useMemo(() => ({ current: list.data?.find((b) => b.id === id) ?? null, mailboxes: list.data ?? [], switchTo }), [list.data, id, switchTo]);
+  if (combined && id) return null;
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 

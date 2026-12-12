@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
+import { checkCombinedInbox, checkOfflineStorage } from './inboxes';
 import { checkMobileCompose } from './mobile-compose';
 
 test('set up a mailbox, sign in, and reopen an autosaved draft', async ({ page, browser }) => {
+  test.setTimeout(90_000);
   const password = randomUUID();
   await page.goto('/');
   await page.getByPlaceholder('Fernhill Mail').fill('Smoke Test');
@@ -20,6 +22,9 @@ test('set up a mailbox, sign in, and reopen an autosaved draft', async ({ page, 
 
   await test.step('Compose and send above a mobile keyboard', () => checkMobileCompose(browser, page.context()));
 
+  await test.step('Filter and page across accounts, including a partial failure', () => checkCombinedInbox(browser, page.context()));
+  await test.step('Keep the editor open when device storage is full', () => checkOfflineStorage(browser, page.context()));
+
   // This session injects HTTP failures. Route requests directly through Playwright.
   const login = await browser.newPage({ serviceWorkers: 'block' });
   try {
@@ -28,6 +33,20 @@ test('set up a mailbox, sign in, and reopen an autosaved draft', async ({ page, 
     await login.getByLabel(/^Password/).fill(password);
     await login.getByRole('button', { name: 'Sign in', exact: true }).click();
     await expect(login.getByText(/Welcome to Smoke Test/).first()).toBeVisible();
+    const search = login.getByPlaceholder('Search mail');
+    await search.fill('50% off');
+    await search.press('Enter');
+    await expect(login).toHaveURL(/search\/50%25/);
+    await expect(search).toHaveValue('50% off');
+    await search.fill('is:unread newer_than:7d filename:pdf -has:attachment');
+    await login.getByRole('button', { name: 'Show search options' }).click();
+    const panel = login.getByRole('form', { name: 'Search options' });
+    await panel.getByLabel('From', { exact: true }).fill('alex@example.test');
+    await panel.getByRole('button', { name: 'Search', exact: true }).click();
+    for (const token of ['is:unread', 'newer_than:7d', 'filename:pdf', '-has:attachment', 'from:alex@example.test']) {
+      await expect(search).toHaveValue(new RegExp(token));
+    }
+    await login.getByRole('button', { name: 'Clear search' }).click();
     await login.getByRole('button', { name: 'Compose', exact: true }).click();
     const subject = login.getByLabel('Subject', { exact: true });
     const body = login.locator('[contenteditable=true]');

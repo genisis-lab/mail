@@ -107,7 +107,7 @@ one for their properties is an error). Your own account's value also has `prefer
 may unlock the admin panel from the app (see below), else `null`. Every account's value
 also has `features`, a list of what this server offers an app, so it can hide the rest on an
 older server: `images` (only when the picture proxy is on; self-hosted Wren has none),
-`avatars`, `categories`, `labelColors`, `threadActions`, `safety`, `codes`, `privateLinks`,
+`avatars`, `categories`, `searchFilters`, `labelColors`, `threadActions`, `safety`, `codes`, `privateLinks`,
 `nudges`, `report`, `sendNow` and `retry`, and in your own account `savedReplies`,
 `settings` and `vacationContactsOnly`. The session's own Wren value has `avatarUrl`, a
 template like `downloadUrl`: `<server>/jmap/avatar/{accountId}/{address}`.
@@ -136,12 +136,27 @@ template like `downloadUrl`: `<server>/jmap/avatar/{accountId}/{address}`.
 - **Tabs and nudges in queries.** Email/query takes `category` (`"primary"`, `"updates"` or
   `"promotions"`) and `nudged` (`true` or `false`) as filter conditions. Other values are
   `unsupportedFilter`; each counts as one of the filter's 90 parameters.
+- **Search filters.** Accounts advertising `searchFilters` accept four additional Email/query
+  conditions with the Wren capability. `filename` and `deliveredTo` match a substring of an
+  attachment name or the address that received the message. The characters `%` and `_` are
+  literal. `hasPackage` is a boolean for shipping mail, excluding orders awaiting shipment.
+  `phrase` matches a sequence of words together in the full-text index. Use JMAP's `NOT`
+  operator to exclude matches. Clients should check the feature on each account before
+  searching to avoid dropping a condition on older servers.
 - **Label colours.** Mailbox has `color` (`#rrggbb` for a label, `null` for a built-in
   mailbox). Mailbox/set create and update take it; a bad value is `invalidProperties` and
   changing a built-in mailbox's is `forbidden`. A colour change shows in Mailbox/changes.
 - **Pictures of people.** `GET /jmap/avatar/{accountId}/{address}` with the app password
   answers as the web's `/api/avatars/:address` does (your own settings, rate limit and cache
   headers): the picture, or 404 when there is none.
+- **Repeating sends.** Accounts advertising `recurringSend` accept
+  `recurrence: { frequency: "weekly", timeZone: "America/New_York" }` on a scheduled
+  `EmailSubmission/set` creation. Frequencies are `daily`, `weekly` and `monthly`.
+  Use a future HOLDUNTIL or HOLDFOR. Each successful delivery schedules one copy
+  at the original local time, using the last day in shorter months. Missed dates
+  are skipped. `EmailSubmission/get` returns the frequency as `recurrence` on the
+  queued submission. Cancelling that submission stops the series and restores
+  the draft. Repeats are for personal mail without private links, PGP or reply reminders.
 - **Private links.** `privateLinkDays: 1 | 7 | 30` on an EmailSubmission you create sends
   the message as a private link that stops working after that many days, like the web's
   compose option.
@@ -162,6 +177,30 @@ template like `downloadUrl`: `<server>/jmap/avatar/{accountId}/{address}`.
   (forwarding, sign-in alerts, two-step sign-in, app passwords) isn't here on purpose: an app
   password reads and sends mail, it doesn't get to send your mail elsewhere for good or hide
   new sign-ins.
+- **Pinned conversations.** Accounts listing `pins` support `pin` and `unpin` in
+  `Thread/act`. Every email in the conversation has the same Boolean `pinned`
+  property. Sort an inbox query by `pinned` descending, then `receivedAt`
+  descending to put pinned conversations first across pages. Pins leave the
+  messages in their existing folders.
+- **Waiting for replies.** Accounts listing `waiting` accept a UTCDate in
+  `draftFollowUpAt` when creating a draft with `Email/set`. Read it back with
+  `Email/get`. An `EmailSubmission/set` create can override the draft reminder
+  with `followUpAt` or clear it with `null`. Choose a time after the scheduled
+  send. The reminder starts on successful delivery. Cancelling a pending send
+  restores the reminder on the draft. Use `Email/query` with `{ "waiting": true }`
+  and `collapseThreads: true` to find conversations still awaiting a reply.
+  Sorting by `followUpAt` ascending puts due nudges first, then upcoming reminders.
+- **Shared inboxes.** Accounts with the `team` feature offer `Team/get` with
+  `{ threadId }` and `Team/update` with `{ threadId, change }`. Use
+  `{ type: "assign", memberId: 42 }` (null to clear), `{ type: "resolve", resolved: true }`
+  (false to reopen) or `{ type: "note", text: "..." }` (up to 2,000 characters).
+  Both return `members`, `me`, `assignedTo`, `resolved`, the latest 50 internal
+  `notes` (oldest first, `createdAt` in Unix milliseconds) and `olderNotes`.
+  Member identifiers are numbers. Notes stay separate from email. `Email/get`
+  can request `teamLabel` for the assignee’s name or “Resolved”.
+  When a teammate has already sent or queued a reply to the same Message-ID,
+  `EmailSubmission/set` reports `teamReply` and leaves the draft intact. After
+  the person confirms, retry with `confirmTeamReply: true` on the submission.
 - **Conversations.** `Thread/act` with `{ threadIds, action }` (up to 500 thread ids;
   unknown ones are ignored) does what the web's conversation menu does and returns
   `{ changed }`. `action.type` is `"mute"`, `"unmute"`, `"category"` (with `category`:
@@ -171,6 +210,14 @@ template like `downloadUrl`: `<server>/jmap/avatar/{accountId}/{address}`.
   the conversation to Spam and alerts the admins, as the web's Report phishing does (received
   mail only). `Sender/block` with `{ address }` (an address or a domain) blocks the sender and
   moves their mail in the Inbox and Archive to Spam; it returns `{ address, moved }`.
+- **Outbox.** Accounts advertising `outbox` with `canSend` accept `Outbox/get` with
+  `{ accountId, before? }`. The response contains `accountId`, a `list` of up to
+  50 submissions (newest first) and `next`. Pass the submission id in `next` as
+  `before` for the next page. A null value means there are no more pages.
+  Each entry has `id`, `emailId`, `threadId`, `subject`, `sender`, `status`
+  (`queued`, `sending` or `failed`), `error`, `nextAttempt`, `recurrence` and
+  `canStop`. Use `EmailSubmission/set` to cancel a stoppable submission.
+  Mail queued on a device appears here only after the server accepts it.
 - **Sending.** `EmailSubmission/sendNow` with `{ emailId }` skips the rest of an undo-send
   wait (`invalidArguments` once the message is no longer waiting). `EmailSubmission/retry`
   with `{ emailId }` tries a failed send again. `PrivateLink/withdraw` with `{ emailId }`

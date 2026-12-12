@@ -234,7 +234,13 @@ export async function calendarEvents(userId: number, from: number, to: number): 
   const own = all<CalendarEventRow>('SELECT * FROM calendar_events WHERE user_id = ? AND start_at < ? AND MAX(end_at, start_at + 1) > ?', [userId, to, from]).map(
     (r): CalendarItem => ({ id: r.id, title: r.title, start: r.start_at, end: r.end_at, allDay: !!r.all_day, location: r.location, notes: r.notes, invite: null }),
   );
-  // shortcut: reads every invitation in the mailbox on each load; keep start/end in their own columns if mailboxes collect many thousands.
+  const invites = calendarInvitations(userId).filter((e) => overlaps(e.start, e.end, from, to));
+  return { events: [...own, ...invites].sort((a, b) => a.start - b.start), more };
+}
+
+/** The same resolved invitations back the web calendar and JMAP query/get. A cancellation's
+ * message id may be current even though its date comes from another message. */
+export function calendarInvitations(userId: number): CalendarItem[] {
   const rows = all<{ id: number; thread_id: number; invite: string; rsvp: string | null }>(
     `SELECT id, thread_id, invite, rsvp FROM messages WHERE user_id = ? AND invite <> '' AND folder NOT IN ('spam','trash','drafts') ORDER BY date, id`,
     [userId],
@@ -275,7 +281,7 @@ export async function calendarEvents(userId: number, from: number, to: number): 
   const invites: CalendarItem[] = [];
   for (const { row, facts: f, answer } of latest.values()) {
     // shortcut: a repeating invitation shows its first occurrence only; expand its RRULE here if people need the rest.
-    if (f.start === null || f.end === null || !overlaps(f.start, f.end, from, to)) continue;
+    if (f.start === null || f.end === null) continue;
     const given = answer ?? f.me;
     invites.push({
       id: null,
@@ -288,7 +294,7 @@ export async function calendarEvents(userId: number, from: number, to: number): 
       invite: { messageId: row.id, threadId: row.thread_id, answer: given && ANSWERS.has(given) ? (given as Rsvp) : null, cancelled: f.cancelled, recurring: f.recurring },
     });
   }
-  return { events: [...own, ...invites].sort((a, b) => a.start - b.start), more };
+  return invites;
 }
 
 /** An event the person added, as a .ics file. */

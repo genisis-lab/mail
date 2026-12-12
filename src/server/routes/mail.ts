@@ -20,8 +20,20 @@ import { parcelNote, parcelRowsOnce } from '../mail/parcel.js';
 import { listSubscriptions, recentPackages } from '../services/mail-lists.js';
 import { contactSchema, createGroup, deleteContact, deleteGroup, exportContacts, groupSchema, groupsFor, importContacts, importSchema, saveContact, updateContact, updateGroup } from '../services/contacts.js';
 import { linkAttachment, linkContent, ownLink, revokeLink } from '../mail/private.js';
+import { teamChange, teamThread } from '../services/team.js';
 
 export const mailRoutes = new Hono<AppEnv>();
+
+mailRoutes.get('/threads/:id/team', (c) => {
+  if (!c.get('mailbox')) throw forbidden('Choose a shared mailbox');
+  return c.json(teamThread(c.get('user').id, c.get('actor').id, intParam(c, 'id')));
+});
+
+mailRoutes.post('/threads/:id/team', async (c) => {
+  if (!c.get('mailbox')) throw forbidden('Choose a shared mailbox');
+  const change = await body(c, teamChange);
+  return c.json(teamThread(c.get('user').id, c.get('actor').id, intParam(c, 'id'), change));
+});
 
 mailRoutes.get('/threads', (c) => {
   const user = c.get('user');
@@ -35,6 +47,8 @@ mailRoutes.get('/threads', (c) => {
     category: (category as Category) || undefined,
     labelId: label ? Number(label) : undefined,
     query: c.req.query('q') ?? undefined,
+    unreadOnly: c.req.query('unreadOnly') === '1',
+    inboxOnly: c.req.query('inboxOnly') === '1',
     page: Number(c.req.query('page') ?? 1),
     pageSize: Number(c.req.query('pageSize') ?? 50),
   });
@@ -63,7 +77,7 @@ const actionSchema = z.object({
     z.object({ type: z.literal('snooze'), until: z.number().int() }),
     z.object({ type: z.enum(['label', 'unlabel']), labelId: z.number().int().positive() }),
     z.object({ type: z.literal('category'), category: z.enum(['primary', 'updates', 'promotions']) }),
-    z.object({ type: z.enum(['mute', 'unmute', 'cancelFollowUp', 'merge']) }),
+    z.object({ type: z.enum(['mute', 'unmute', 'pin', 'unpin', 'cancelFollowUp', 'merge']) }),
     z.object({ type: z.literal('followUp'), at: z.number().int() }),
   ]),
 });
@@ -266,10 +280,13 @@ mailRoutes.post('/messages/:id/unsubscribe', async (c) => {
 });
 
 mailRoutes.post('/messages/:id/retry', (c) => {
+  const box = c.get('mailbox');
+  if (box && !box.canSend) throw forbidden('You can read this shared mailbox, but not send from it');
   const user = c.get('user');
   const id = intParam(c, 'id');
   const job = get<{ id: number }>(`SELECT o.id FROM outbox o JOIN messages m ON m.id = o.message_id WHERE m.id = ? AND m.user_id = ? ORDER BY o.id DESC LIMIT 1`, [id, user.id]);
-  if (!job || !retryOutbox(job.id)) throw badRequest('This message cannot be retried');
+  const expected = c.req.query('job');
+  if (!job || (expected !== undefined && job.id !== Number(expected)) || !retryOutbox(job.id)) throw badRequest('This message cannot be retried');
   return c.json({ ok: true });
 });
 

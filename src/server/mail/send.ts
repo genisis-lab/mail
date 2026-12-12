@@ -1,10 +1,11 @@
 import type { Addr } from '../../shared/types.js';
 import { all, get, insert, now, run, tx } from '../db/index.js';
 import { isEmail, parseAddresses, uniqueAddrs } from '../lib/addr.js';
-import { badRequest, notFound, tooMany } from '../lib/http.js';
+import { badRequest, HttpError, notFound, tooMany } from '../lib/http.js';
 import { getSettings } from '../settings.js';
 import { getPrefs, getUser, identities, sendLimit, sentToday, userAddresses } from '../services/users.js';
 import { guardSend } from '../services/send-guard.js';
+import { checkTeamReply } from '../services/team.js';
 import { getBlob, putBlob } from './blobs.js';
 import { bodyColumns, loadBody, type BodyColumns } from './body.js';
 import { buildMime, quoteHtml, escapeHtml } from './compose.js';
@@ -12,7 +13,8 @@ import { addFooter, domainFooter, isPgp, removeFooter } from './footer.js';
 import { cancelOutbox, enqueue } from './outbound.js';
 import { htmlToText, makeSnippet } from './parse.js';
 import { isPrivate, linkMade, setPrivate } from './private.js';
-import { indexMessage, touchContacts } from './store.js';
+import { nextOccurrence, type Recurrence, type RepeatRule } from './recurrence.js';
+import { indexMessage, storeMessage, touchContacts } from './store.js';
 import { getMessage } from './threads.js';
 
 export interface DraftInput {
@@ -33,6 +35,7 @@ export interface DraftInput {
   forwardOfId?: number | null;
   /** Send as a private link that works for this many days (null: a normal message). Web compose only. */
   privateDays?: number | null;
+  followUpAt?: number | null;
 }
 
 function addrList(v: string | Addr[] | undefined): Addr[] {
@@ -141,6 +144,7 @@ export async function saveDraft(userId: number, input: DraftInput): Promise<numb
     }
     if (input.attachments) linkAttachments(userId, draftId, input.attachments);
     if (input.pgpSign !== undefined) run('UPDATE messages SET pgp_sign = ? WHERE id = ?', [input.pgpSign ? 1 : 0, draftId]);
+    if (input.followUpAt !== undefined) run('UPDATE messages SET draft_follow_up_at = ? WHERE id = ?', [input.followUpAt, draftId]);
     if (input.privateDays !== undefined) setPrivate(userId, draftId, input.privateDays);
     indexMessage(draftId);
     return draftId;
@@ -158,6 +162,11 @@ export function deleteDraft(userId: number, id: number) {
 }
 
 export interface SendOptions {
+  recurrence?: Recurrence | null;
+  /** Browser send id, scoped to the person sending. */
+  clientSendId?: string;
+  confirmTeamReply?: boolean;
+  followUpAt?: number | null;
   /** Absolute time for scheduled send. */
   sendAt?: number | null;
   /** Override the user's undo-send delay (API sends use 0). */
@@ -171,13 +180,34 @@ export interface SendOptions {
 
 /** Turn a draft into a queued outgoing message. */
 export async function sendDraft(userId: number, draftId: number, opts: SendOptions = {}): Promise<{ id: number; sendAt: number; undoUntil: number | null }> {
+  return queueMessage(userId, draftId, opts);
+}
+
+interface RepeatSource {
+  id: number;
+  user_id: number;
+  created_at: number;
+  send_at: number;
+  recurrence: string;
+  subject: string;
+}
+
+async function queueMessage(userId: number, draftId: number, opts: SendOptions, source?: RepeatSource) {
   const user = getUser(userId);
   if (!user || user.status !== 'active') throw badRequest('Account is not active');
   // Sending paused, or about to be (an hourly burst, many bounces): the mailbox and whoever pressed Send.
   await guardSend([userId, opts.sentBy ?? userId]);
-  const d = get<any>(`SELECT * FROM messages WHERE id = ? AND user_id = ? AND folder = 'drafts'`, [draftId, userId]);
+  const d = source
+    ? get<any>(`SELECT * FROM messages WHERE id = ? AND user_id = ? AND created_at = ? AND status = 'sent' AND recurrence = ?`, [draftId, userId, source.created_at, source.recurrence])
+    : get<any>(`SELECT * FROM messages WHERE id = ? AND user_id = ? AND folder = 'drafts'`, [draftId, userId]);
   if (!d) throw notFound('Draft not found');
   await loadBody(d);
+  if (source && d.footer_text) {
+    const clean = removeFooter({ html: d.html_body, text: d.text_body }, d.footer_text);
+    d.html_body = clean.html;
+    d.text_body = clean.text;
+  }
+  const followUpAt: number | null = opts.followUpAt === undefined ? d.draft_follow_up_at : opts.followUpAt;
 
   const to: Addr[] = JSON.parse(d.to_json);
   const cc: Addr[] = JSON.parse(d.cc_json);
@@ -198,6 +228,12 @@ export async function sendDraft(userId: number, draftId: number, opts: SendOptio
   const refs: string[] = (d.refs || '').split(/\s+/).filter(Boolean);
   // A private message's content never enters the outbox: it's replaced by the notice as it goes out (private.ts).
   const priv = isPrivate(draftId);
+  if (opts.recurrence) {
+    if (user.kind !== 'person' || (opts.sentBy ?? userId) !== userId) throw badRequest('Only personal accounts can send repeating mail');
+    if (priv || isPgp(d, atts) || opts.calendar) throw badRequest('Private, signed or encrypted messages and meeting replies cannot repeat');
+    if (followUpAt != null) throw badRequest('Turn off the reply reminder before scheduling a repeating message');
+    if (!opts.sendAt || opts.sendAt > now() + 365 * 86_400_000) throw badRequest('Choose a first send time within the next year');
+  }
   // The domain's footer goes on the end, the same in the Sent copy; never on signed or encrypted mail.
   const footer = priv || isPgp(d, atts) ? null : domainFooter(from.address);
   // A plain-text draft (encrypted or signed) goes out as text/plain alone. The editor's own
@@ -209,10 +245,12 @@ export async function sendDraft(userId: number, draftId: number, opts: SendOptio
     ({ html, text } = addFooter({ html, text: text ?? (html ? htmlToText(html) : '') }, footer));
     const kept = addFooter({ html: d.html_body, text: d.text_body ?? (d.html_body ? htmlToText(d.html_body) : '') }, footer);
     stored = await bodyColumns(kept.text, kept.html);
+  } else if (source && d.footer_text) {
+    stored = await bodyColumns(d.text_body, d.html_body);
   }
   const { raw, messageId } = await buildMime({
     // Drafts made by a mail app (JMAP) already have their Message-ID.
-    messageId: d.message_id || undefined,
+    messageId: source ? undefined : d.message_id || undefined,
     from,
     to,
     cc,
@@ -239,7 +277,31 @@ export async function sendDraft(userId: number, draftId: number, opts: SendOptio
   const scheduled = !!opts.sendAt && opts.sendAt > ts + 30_000;
   const sendAt = scheduled ? opts.sendAt! : ts + Math.max(0, Math.min(undo, 30)) * 1000;
 
+  if (opts.recurrence && !scheduled) throw badRequest('Choose a first send time at least one minute ahead');
+  if (followUpAt !== null && followUpAt <= sendAt) throw badRequest('Choose a reminder after the message will be sent');
   tx(() => {
+    if (user.kind === 'shared' && d.in_reply_to && opts.sentBy && !opts.confirmTeamReply) {
+      checkTeamReply(userId, opts.sentBy, d.thread_id, d.in_reply_to);
+    }
+    if (source) {
+      // Transfer the rule exactly once. A retry or overlapping alarm can never create two copies.
+      const claimed = run(`UPDATE messages SET recurrence = NULL WHERE id = ? AND user_id = ? AND created_at = ?
+        AND recurrence = ? AND status = 'sent'`, [source.id, userId, source.created_at, source.recurrence]);
+      if (!claimed.changes) throw badRequest('This send was already repeated');
+      draftId = insert(`INSERT INTO messages (user_id, thread_id, folder, direction, from_addr, from_name, identity,
+          to_json, cc_json, bcc_json, subject, snippet, text_body, html_body, body_blob, date, size, is_read, status, in_reply_to, refs, created_at)
+        SELECT user_id, thread_id, 'drafts', 'out', from_addr, from_name, identity, to_json, cc_json, bcc_json, subject, snippet,
+          text_body, html_body, body_blob, ?, size, 1, 'draft', in_reply_to, refs, ? FROM messages WHERE id = ?`, [ts, ts, source.id]);
+      linkAttachments(userId, draftId, atts.map((a) => a.id));
+    } else if (!get("SELECT 1 FROM messages WHERE id = ? AND user_id = ? AND folder = 'drafts' AND jmap_rev = ? AND created_at = ?",
+      [draftId, userId, d.jmap_rev, d.created_at])) {
+      throw badRequest('This draft was changed or already sent. Open the latest copy before sending.');
+    }
+    if (opts.recurrence) {
+      const rule = source?.recurrence ?? JSON.stringify({ ...opts.recurrence, anchor: sendAt });
+      run('UPDATE messages SET recurrence = ? WHERE id = ?', [rule, draftId]);
+    }
+    if (opts.followUpAt !== undefined) run('UPDATE messages SET draft_follow_up_at = ? WHERE id = ?', [followUpAt, draftId]);
     run(
       `UPDATE messages SET folder = 'sent', status = 'queued', message_id = ?, raw_blob = ?, size = ?, date = ?, send_at = ?,
          is_scheduled = ?, from_addr = ?, from_name = ?, last_error = NULL, sent_by = ? WHERE id = ?`,
@@ -255,6 +317,7 @@ export async function sendDraft(userId: number, draftId: number, opts: SendOptio
         draftId,
       ]);
     }
+    if (source) indexMessage(draftId);
     // A reply to a thread that is otherwise only a draft keeps the thread subject in sync.
     run('UPDATE threads SET last_date = MAX(last_date, ?) WHERE id = ?', [ts, d.thread_id]);
     // Following up yourself answers a "no reply yet" nudge.
@@ -262,7 +325,7 @@ export async function sendDraft(userId: number, draftId: number, opts: SendOptio
     // The message this answers is marked answered (the $answered keyword mail apps show).
     if (d.in_reply_to) addKeyword(userId, d.in_reply_to, '$answered');
     run('UPDATE users SET used_bytes = used_bytes + ? WHERE id = ?', [raw.length, userId]);
-    enqueue({
+    const jobId = enqueue({
       kind: opts.kind ?? 'user',
       userId,
       messageId: draftId,
@@ -272,9 +335,41 @@ export async function sendDraft(userId: number, draftId: number, opts: SendOptio
       subject: d.subject,
       sendAt,
     });
+    // Stored with the job in the same transaction. A competing retry can't issue a second delivery.
+    if (opts.clientSendId) run('INSERT INTO send_receipts (user_id, client_send_id, outbox_id) VALUES (?, ?, ?)', [userId, opts.clientSendId, jobId]);
   });
   touchContacts(userId, all_);
   return { id: draftId, sendAt, undoUntil: scheduled ? null : sendAt };
+}
+
+/**
+ * Queue one future copy only after successful delivery. Persisting the rule on the sent row
+ * allows the next alarm to finish the work after a restart. No client needs to stay open.
+ */
+export async function advanceRecurring() {
+  const completed = all<RepeatSource>(`SELECT id, user_id, created_at, send_at, recurrence, subject
+    FROM messages WHERE status = 'sent' AND recurrence IS NOT NULL ORDER BY id LIMIT 4`);
+  for (const source of completed) {
+    try {
+      const recurrence: RepeatRule = JSON.parse(source.recurrence);
+      const sendAt = nextOccurrence(recurrence, Math.max(source.send_at, now() + 60_000));
+      await queueMessage(source.user_id, source.id, { recurrence, sendAt }, source);
+    } catch (err) {
+      // Fail closed and notify the sender if the address, limits or storage no longer allow another copy.
+      const stopped = run("UPDATE messages SET recurrence = NULL WHERE id = ? AND user_id = ? AND created_at = ? AND status = 'sent' AND recurrence = ?",
+        [source.id, source.user_id, source.created_at, source.recurrence]);
+      const user = getUser(source.user_id);
+      if (!stopped.changes || !user) continue;
+      const reason = err instanceof HttpError ? err.message : 'The next copy could not be prepared.';
+      const text = `Your message “${source.subject}” went out, but future repeats have stopped. ${reason} You can schedule a new series from Compose.`;
+      await storeMessage({
+        userId: user.id, folder: 'inbox', direction: 'in', messageId: null, inReplyTo: null, references: [],
+        from: { name: 'Mail Delivery Subsystem', address: 'mailer-daemon@' + user.email.split('@')[1] },
+        to: [{ address: user.email }], cc: [], replyTo: null, subject: 'Repeating send stopped',
+        text, html: null, date: now(), size: text.length, rawBlob: null, attachments: [], source: 'system',
+      });
+    }
+  }
 }
 
 /** Add a JMAP keyword (see src/server/jmap) to the user's messages with this Message-ID. */
@@ -288,27 +383,34 @@ function addKeyword(userId: number, messageId: string, keyword: string) {
 
 /** Undo send / cancel a scheduled message: turns it back into a draft. */
 export async function cancelSend(userId: number, messageId: number): Promise<boolean> {
-  const m = get<any>(`SELECT id, status, size, footer_text, html_body, text_body, body_blob FROM messages WHERE id = ? AND user_id = ? AND folder = 'sent'`, [messageId, userId]);
-  if (!m || m.status !== 'queued') return false;
+  const m = get<any>(`SELECT m.id, m.size, m.footer_text, m.html_body, m.text_body, m.body_blob, o.id AS job_id
+    FROM messages m JOIN outbox o ON o.message_id = m.id
+    WHERE m.id = ? AND m.user_id = ? AND m.folder = 'sent' AND m.status = 'queued' AND o.status = 'queued'
+    ORDER BY o.id DESC LIMIT 1`, [messageId, userId]);
+  if (!m) return false;
   // The draft comes back as it was written, without the domain footer.
   const body = m.footer_text ? await loadBody(m).then((r) => removeFooter({ html: r.html_body, text: r.text_body }, m.footer_text)) : null;
   const restored = body && (await bodyColumns(body.text, body.html));
-  // A private message being retried already has its link (and someone may have it).
-  if (linkMade(messageId) || !cancelOutbox(messageId)) return false;
-  run(
-    `UPDATE messages SET folder = 'drafts', status = 'draft', send_at = NULL, is_scheduled = 0, raw_blob = NULL, message_id = NULL WHERE id = ?`,
-    [messageId],
-  );
-  if (restored) {
-    run('UPDATE messages SET html_body = ?, text_body = ?, body_blob = ?, footer_text = NULL, jmap_rev = jmap_rev + 1 WHERE id = ?', [
-      restored.html_body,
-      restored.text_body,
-      restored.body_blob,
-      messageId,
-    ]);
-  }
-  run('UPDATE users SET used_bytes = MAX(0, used_bytes - ?) WHERE id = ?', [m.size, userId]);
-  return true;
+  return tx(() => {
+    // Restoring a large body can yield. Never cancel a later submission of this draft,
+    // or a private message whose link may already have reached a recipient.
+    if (linkMade(messageId) || !cancelOutbox(messageId, m.job_id)) return false;
+    run(
+      `UPDATE messages SET folder = 'drafts', status = 'draft', send_at = NULL, is_scheduled = 0, raw_blob = NULL,
+         message_id = NULL, last_error = NULL WHERE id = ?`,
+      [messageId],
+    );
+    if (restored) {
+      run('UPDATE messages SET html_body = ?, text_body = ?, body_blob = ?, footer_text = NULL, jmap_rev = jmap_rev + 1 WHERE id = ?', [
+        restored.html_body,
+        restored.text_body,
+        restored.body_blob,
+        messageId,
+      ]);
+    }
+    run('UPDATE users SET used_bytes = MAX(0, used_bytes - ?) WHERE id = ?', [m.size, userId]);
+    return true;
+  });
 }
 
 /** Send now: skip what's left of the undo-send wait. False once it was undone (or for a scheduled send). */

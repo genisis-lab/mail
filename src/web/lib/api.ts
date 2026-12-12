@@ -3,6 +3,7 @@ export class ApiError extends Error {
     message: string,
     public status: number,
     public code?: string,
+    public draftId?: number,
   ) {
     super(message);
   }
@@ -64,7 +65,7 @@ async function request<T>(method: string, url: string, data?: Json | FormData, m
     parsed = { error: text };
   }
   if (!res.ok) {
-    const err = new ApiError(parsed?.error || `Request failed (${res.status})`, res.status, parsed?.code);
+    const err = new ApiError(parsed?.error || `Request failed (${res.status})`, res.status, parsed?.code, parsed?.draftId);
     // This tab's account was signed out (a request for another account here says nothing about this one).
     if (res.status === 401 && account === currentAccount && !url.startsWith('/api/auth/')) window.dispatchEvent(new CustomEvent('wren:unauthorized'));
     // Something must happen before anything else (2-step setup, a new password): reload the session to show it.

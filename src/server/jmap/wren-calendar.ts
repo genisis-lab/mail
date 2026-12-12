@@ -7,7 +7,7 @@
 import { all, get } from '../db/index.js';
 import { sha256 } from '../lib/crypto.js';
 import { HttpError } from '../lib/http.js';
-import { calendarEvents, checkRange, createEvent, deleteEvent, eventSchema, inviteFor, updateEvent, type CalendarEventRow } from '../services/calendar.js';
+import { calendarEvents, calendarInvitations, checkRange, createEvent, deleteEvent, eventSchema, inviteFor, updateEvent, type CalendarEventRow } from '../services/calendar.js';
 import type { CalendarItem } from '../../shared/types.js';
 import { emailId, threadId } from './ids.js';
 import { MethodError, SetError, asSetError } from './errors.js';
@@ -89,24 +89,20 @@ method('CalendarEvent/get', CAP.wren, async (args, ctx) => {
   if (!wanted) {
     for (const r of own) out.push(ownObject(r));
   } else {
+    // Resolve updates once per batch, including cancellations with no DTSTART of their own.
+    const invitations = wanted.some((id) => /^i\d{1,15}$/.test(id))
+      ? new Map(calendarInvitations(ctx.user.id).map((item) => [`i${item.invite!.messageId}`, item]))
+      : null;
     for (const id of wanted) {
       if (/^\d{1,15}$/.test(id)) {
         const r = own.find((o) => o.id === Number(id));
         if (r) out.push(ownObject(r));
         else notFound.push(id);
-      } else if (/^i\d{1,15}$/.test(id)) {
-        const m = get<{ invite: string }>(`SELECT invite FROM messages WHERE id = ? AND user_id = ? AND invite <> ''`, [Number(id.slice(1)), ctx.user.id]);
-        let facts: { start: number | null; end: number | null } | null = null;
-        try {
-          facts = m ? JSON.parse(m.invite) : null;
-        } catch { /* unreadable: not found */ }
-        const item =
-          facts && facts.start !== null && facts.end !== null
-            ? (await calendarEvents(ctx.user.id, facts.start, Math.max(facts.end, facts.start + 1))).events.find((e) => e.invite?.messageId === Number(id.slice(1)))
-            : undefined;
+      } else {
+        const item = invitations?.get(id);
         if (item) out.push(await inviteObject(ctx.user.id, item));
         else notFound.push(id);
-      } else notFound.push(id);
+      }
     }
   }
   return { accountId: ctx.accountId, state: calendarState(ctx.user.id), list: out.map((o) => pick(o, props)), notFound };

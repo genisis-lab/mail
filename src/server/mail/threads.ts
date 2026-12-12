@@ -1,5 +1,6 @@
 import type { Addr, AttachmentInfo, Category, Folder, MessageDetail, ThreadDetail, ThreadSummary, View } from '../../shared/types.js';
 import { all, get, IN_LIST, listParam, now, run, tx } from '../db/index.js';
+import { TEAM_LABEL } from '../services/team.js';
 import { userAddresses } from '../services/users.js';
 import { loadBody } from './body.js';
 import { findOneTimeCode } from './otp.js';
@@ -10,7 +11,11 @@ import { buildSearch } from './search.js';
 import { assertNotOnHold, purgeMessages } from './store.js';
 import { rememberSenders } from './sender-verdicts.js';
 
-export const VIEWS: View[] = ['inbox', 'starred', 'snoozed', 'important', 'sent', 'scheduled', 'drafts', 'all', 'spam', 'trash'];
+export const VIEWS: View[] = ['inbox', 'starred', 'snoozed', 'important', 'sent', 'waiting', 'scheduled', 'drafts', 'all', 'spam', 'trash'];
+
+// Keep due nudges in Waiting until a reply arrives or the person marks them done.
+export const WAITING = `m.folder = 'sent' AND m.direction = 'out' AND m.status = 'sent'
+  AND (m.nudged_at IS NOT NULL OR m.thread_id IN (SELECT id FROM threads WHERE follow_up_at IS NOT NULL))`;
 
 function viewCondition(view: View | undefined, ts: number): { sql: string; params: unknown[] } {
   switch (view) {
@@ -25,6 +30,8 @@ function viewCondition(view: View | undefined, ts: number): { sql: string; param
       return { sql: `m.is_important = 1 AND m.folder NOT IN ('spam','trash','drafts')`, params: [] };
     case 'sent':
       return { sql: `m.folder = 'sent' AND NOT (m.status = 'queued' AND m.is_scheduled = 1)`, params: [] };
+    case 'waiting':
+      return { sql: WAITING, params: [] };
     case 'scheduled':
       return { sql: `m.folder = 'sent' AND m.status = 'queued' AND m.is_scheduled = 1`, params: [] };
     case 'drafts':
@@ -43,6 +50,8 @@ export interface ListOptions {
   view?: View;
   labelId?: number;
   query?: string;
+  unreadOnly?: boolean;
+  inboxOnly?: boolean;
   /** Inbox only: one tab (Primary, Updates, Promotions). */
   category?: Category;
   page?: number;
@@ -100,11 +109,22 @@ export function listThreads(userId: number, opts: ListOptions): { threads: Threa
     }
   }
 
+  // Apply these before counting and paging. A query normally spans all folders.
+  if (opts.unreadOnly) where.push('m.is_read = 0');
+  if (opts.inboxOnly && opts.query?.trim()) {
+    const inbox = viewCondition('inbox', ts);
+    where.push(inbox.sql);
+    params.push(...inbox.params);
+  }
   const whereSql = where.join(' AND ');
   const total = get<{ c: number }>(`SELECT COUNT(DISTINCT m.thread_id) AS c FROM messages m WHERE ${whereSql}`, params)?.c ?? 0;
-  const pageRows = all<{ thread_id: number; last_date: number }>(
-    `SELECT m.thread_id, MAX(MAX(m.date, COALESCE(m.woke_at, 0))) AS last_date FROM messages m WHERE ${whereSql}
-     GROUP BY m.thread_id ORDER BY last_date DESC LIMIT ? OFFSET ?`,
+  // Order the full set before taking the page, preserving the order of searches and labels.
+  const view = opts.query?.trim() || opts.labelId ? undefined : opts.view ?? 'inbox';
+  const priority = view === 'inbox' ? 't.pinned DESC, ' : view === 'waiting' ? 't.follow_up_at ASC, ' : '';
+  const pageRows = all<{ thread_id: number; last_date: number; team: string | null; pinned: number; muted: number; follow_up_at: number | null }>(
+    `SELECT m.thread_id, ${TEAM_LABEL} AS team, t.pinned, t.muted, t.follow_up_at, MAX(MAX(m.date, COALESCE(m.woke_at, 0))) AS last_date
+       FROM messages m JOIN threads t ON t.id = m.thread_id WHERE ${whereSql}
+     GROUP BY m.thread_id ORDER BY ${priority}last_date DESC, m.thread_id DESC LIMIT ? OFFSET ?`,
     [...params, pageSize, (page - 1) * pageSize],
   );
   if (!pageRows.length) return { threads: [], total, page, pageSize };
@@ -134,15 +154,12 @@ export function listThreads(userId: number, opts: ListOptions): { threads: Threa
   const byThread = new Map<number, SummaryRow[]>();
   for (const r of rows) byThread.set(r.thread_id, [...(byThread.get(r.thread_id) ?? []), r]);
 
-  const recipientsView = opts.view === 'sent' || opts.view === 'drafts' || opts.view === 'scheduled';
-  const muted = new Set(
-    all<{ id: number }>(`SELECT id FROM threads WHERE muted = 1 AND id IN ${IN_LIST}`, [listParam(threadIds)]).map((r) => r.id),
-  );
+  const recipientsView = opts.view === 'sent' || opts.view === 'drafts' || opts.view === 'scheduled' || opts.view === 'waiting';
   const codeSince = ts - 24 * 3600_000;
   // Loaded once, and only when a conversation on this page is about a package.
   let parcels: ParcelRow[] | null = null;
   const threads: ThreadSummary[] = [];
-  for (const { thread_id } of pageRows) {
+  for (const { thread_id, last_date, team, muted, pinned, follow_up_at } of pageRows) {
     const msgs = byThread.get(thread_id) ?? [];
     const visible = msgs.filter((m) => m.folder !== 'drafts' || opts.view === 'drafts');
     const viewMsgs = msgs.filter((m) => inView.has(m.id));
@@ -173,6 +190,7 @@ export function listThreads(userId: number, opts: ListOptions): { threads: Threa
 
     threads.push({
       id: thread_id,
+      sortDate: last_date,
       subject: first.subject || latest.subject,
       snippet: latest.snippet,
       participants,
@@ -192,7 +210,10 @@ export function listThreads(userId: number, opts: ListOptions): { threads: Threa
       via,
       // Codes expire quickly: only offer recent ones in the list.
       code: [...viewMsgs].reverse().find((m) => m.direction === 'in' && m.otp && m.date > codeSince)?.otp ?? null,
-      muted: muted.has(thread_id),
+      muted: !!muted,
+      pinned: !!pinned,
+      teamLabel: team ?? undefined,
+      followUpAt: follow_up_at,
       nudge: (() => {
         const n = msgs.find((m) => m.nudged_at);
         return n ? { sentAt: n.date } : null;
@@ -255,6 +276,7 @@ export function toDetail(r: any, atts: AttachmentInfo[], labels: number[]): Mess
     isImportant: !!r.is_important,
     status: r.status,
     sendAt: r.send_at,
+    recurrence: r.recurrence ? JSON.parse(r.recurrence).frequency : null,
     lastError: r.last_error,
     labels,
     attachments: atts,
@@ -276,6 +298,7 @@ export function toDetail(r: any, atts: AttachmentInfo[], labels: number[]): Mess
     images: signedImages(r.html_body),
     privateLink: r.private_link ? JSON.parse(r.private_link) : null,
     pgpSign: !!r.pgp_sign,
+    draftFollowUpAt: r.draft_follow_up_at ?? null,
   };
 }
 
@@ -309,7 +332,7 @@ export async function getMessage(userId: number, id: number): Promise<MessageDet
 }
 
 export async function getThread(userId: number, threadId: number): Promise<ThreadDetail | null> {
-  const t = get<{ id: number; subject: string; muted: number; follow_up_at: number | null }>('SELECT id, subject, muted, follow_up_at FROM threads WHERE id = ? AND user_id = ?', [threadId, userId]);
+  const t = get<{ id: number; subject: string; pinned: number; muted: number; follow_up_at: number | null }>('SELECT id, subject, pinned, muted, follow_up_at FROM threads WHERE id = ? AND user_id = ?', [threadId, userId]);
   if (!t) return null;
   const cols =
     `m.*, sb.name AS sent_by_name, sb.email AS sent_by_email, (SELECT 1 FROM unsubscribes us WHERE us.user_id = m.user_id AND us.sender = m.from_addr) AS unsubscribed, ${PRIVATE_LINK} FROM messages m LEFT JOIN users sb ON sb.id = m.sent_by`;
@@ -337,6 +360,7 @@ export async function getThread(userId: number, threadId: number): Promise<Threa
     subject,
     messages: rows.map((r) => toDetail(r, atts.get(r.id) ?? [], labelMap.get(r.id) ?? [])),
     muted: !!t.muted,
+    pinned: !!t.pinned,
     followUpAt: t.follow_up_at,
     nudged: rows.some((r) => r.nudged_at),
     parcel: (() => {
@@ -356,6 +380,7 @@ export type ThreadAction =
   | { type: 'category'; category: Category }
   /** Mute: new replies skip the inbox (and the conversation leaves it now). */
   | { type: 'mute' | 'unmute' }
+  | { type: 'pin' | 'unpin' }
   /** "Remind me if no reply" by `at`; or cancel it. */
   | { type: 'followUp'; at: number }
   | { type: 'cancelFollowUp' }
@@ -468,6 +493,9 @@ export function applyThreadAction(userId: number, threadIds: number[], action: T
         }
         return upd('category = ?', list, action.category);
       }
+      case 'pin':
+      case 'unpin':
+        return run(`UPDATE threads SET pinned = ? WHERE user_id = ? AND id IN ${IN_LIST}`, [action.type === 'pin' ? 1 : 0, userId, listParam(threadIds)]).changes;
       case 'mute':
       case 'unmute': {
         const own = ownThreads(userId, threadIds);
@@ -486,6 +514,7 @@ export function applyThreadAction(userId: number, threadIds: number[], action: T
           // Waits on the latest message I sent in the conversation.
           const sent = get<{ date: number }>(`SELECT date FROM messages WHERE thread_id = ? AND user_id = ? AND direction = 'out' AND folder = 'sent' ORDER BY date DESC LIMIT 1`, [t, userId]);
           if (!sent) continue;
+          run('UPDATE messages SET nudged_at = NULL WHERE thread_id = ? AND nudged_at IS NOT NULL', [t]);
           n += run('UPDATE threads SET follow_up_at = ?, follow_up_since = ? WHERE id = ?', [action.at, sent.date, t]).changes;
         }
         return n;
@@ -503,11 +532,21 @@ export function applyThreadAction(userId: number, threadIds: number[], action: T
         const first = get<{ thread_id: number }>(`SELECT thread_id FROM messages WHERE thread_id IN ${IN_LIST} ORDER BY date ASC, id ASC LIMIT 1`, [listParam(own)])?.thread_id ?? own[0];
         const others = own.filter((t) => t !== first);
         const moved = run(`UPDATE messages SET thread_id = ? WHERE user_id = ? AND thread_id IN ${IN_LIST}`, [first, userId, listParam(others)]).changes;
-        const agg = get<{ last: number; muted: number; fu: number | null }>(
-          `SELECT MAX(last_date) AS last, MAX(muted) AS muted, MAX(follow_up_at) AS fu FROM threads WHERE id IN ${IN_LIST}`,
+        // Keep all internal notes and leave merged work open if any part is unresolved.
+        run(`UPDATE thread_notes SET thread_id = ? WHERE thread_id IN ${IN_LIST}`, [first, listParam(others)]);
+        run(`UPDATE threads SET resolved = (SELECT MIN(resolved) FROM threads WHERE id IN ${IN_LIST}),
+          assigned_to = COALESCE(assigned_to, (SELECT assigned_to FROM threads WHERE id IN ${IN_LIST} AND assigned_to IS NOT NULL ORDER BY created_at, id LIMIT 1))
+          WHERE id = ?`, [listParam(own), listParam(others), first]);
+        const agg = get<{ last: number; muted: number; pinned: number }>(
+          `SELECT MAX(last_date) AS last, MAX(muted) AS muted, MAX(pinned) AS pinned FROM threads WHERE id IN ${IN_LIST}`,
           [listParam(own)],
         )!;
-        run('UPDATE threads SET last_date = ?, muted = ? WHERE id = ?', [agg.last, agg.muted, first]);
+        const reminder = get<{ follow_up_at: number; follow_up_since: number }>(
+          `SELECT follow_up_at, follow_up_since FROM threads WHERE id IN ${IN_LIST} AND follow_up_at IS NOT NULL ORDER BY follow_up_at LIMIT 1`,
+          [listParam(own)],
+        );
+        run('UPDATE threads SET last_date = ?, muted = ?, pinned = ?, follow_up_at = ?, follow_up_since = ? WHERE id = ?',
+          [agg.last, agg.muted, agg.pinned, reminder?.follow_up_at ?? null, reminder?.follow_up_since ?? null, first]);
         run(`DELETE FROM threads WHERE id IN ${IN_LIST}`, [listParam(others)]);
         return moved;
       }
@@ -599,7 +638,7 @@ export function dueFollowUps(): number {
       const mine = new Set(userAddresses(t.user_id));
       const replies = all<{ from_addr: string }>(`SELECT from_addr FROM messages WHERE thread_id = ? AND direction = 'in' AND folder != 'spam' AND date > ?`, [t.id, t.follow_up_since]);
       if (replies.some((r) => !mine.has(r.from_addr.toLowerCase()))) continue;
-      const sent = get<{ id: number }>(`SELECT id FROM messages WHERE thread_id = ? AND direction = 'out' AND folder = 'sent' ORDER BY date DESC LIMIT 1`, [t.id]);
+      const sent = get<{ id: number }>(`SELECT id FROM messages WHERE thread_id = ? AND direction = 'out' AND folder = 'sent' AND status = 'sent' ORDER BY date DESC LIMIT 1`, [t.id]);
       if (!sent) continue;
       run('UPDATE messages SET nudged_at = ?, woke_at = ?, is_read = 0 WHERE id = ?', [ts, ts, sent.id]);
       run('UPDATE threads SET last_date = ? WHERE id = ?', [ts, t.id]);

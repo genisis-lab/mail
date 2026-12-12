@@ -235,6 +235,8 @@ method('Thread/act', CAP.wren, (args, ctx) => {
   switch (a.type) {
     case 'mute':
     case 'unmute':
+    case 'pin':
+    case 'unpin':
     case 'cancelFollowUp':
     case 'merge':
       action = { type: a.type };
@@ -250,7 +252,7 @@ method('Thread/act', CAP.wren, (args, ctx) => {
       break;
     }
     default:
-      throw new MethodError('invalidArguments', 'type is mute, unmute, category, followUp, cancelFollowUp or merge');
+      throw new MethodError('invalidArguments', 'type is pin, unpin, mute, unmute, category, followUp, cancelFollowUp or merge');
   }
   // Unknown or malformed ids are ignored, as in the web's list. A thread id names one thread for good, so an old
   // id whose row number was reused by a newer thread (another created time) is unknown too.

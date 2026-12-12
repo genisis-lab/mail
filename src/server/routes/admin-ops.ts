@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { all, get, IN_LIST, insert, listParam, now, run } from '../db/index.js';
 import { badRequest, notFound } from '../lib/http.js';
 import { getBlob } from '../mail/blobs.js';
-import { processQueue, retryOutbox } from '../mail/outbound.js';
+import { CAN_RETRY, processQueue, retryOutbox } from '../mail/outbound.js';
 import { platform } from '../platform.js';
 import { getSettings } from '../settings.js';
 import { audit, withVia } from '../services/audit.js';
@@ -182,7 +182,7 @@ adminOpsRoutes.get('/delivery-log/:id', async (c) => {
   );
   if (!l) throw notFound();
   const job = l.outbox_id
-    ? get<any>(`SELECT o.*, p.name AS provider_name FROM outbox o LEFT JOIN providers p ON p.id = o.provider_id WHERE o.id = ?`, [l.outbox_id])
+    ? get<any>(`SELECT o.*, p.name AS provider_name, (${CAN_RETRY}) AS canRetry FROM outbox o LEFT JOIN providers p ON p.id = o.provider_id WHERE o.id = ?`, [l.outbox_id])
     : null;
   const timeline = l.outbox_id
     ? all<any>(`SELECT l.id, l.event, l.recipients, l.detail, l.created_at, p.name AS provider_name FROM delivery_log l LEFT JOIN providers p ON p.id = l.provider_id WHERE l.outbox_id = ? ORDER BY l.id`, [l.outbox_id])
@@ -204,7 +204,7 @@ adminOpsRoutes.get('/delivery-log/:id', async (c) => {
           providerMessageId: job.provider_message_id,
           createdAt: job.created_at,
           updatedAt: job.updated_at,
-          canRetry: ['failed', 'cancelled'].includes(job.status),
+          canRetry: !!job.canRetry,
           canCancel: job.status === 'queued',
         }
       : null,
@@ -215,7 +215,7 @@ adminOpsRoutes.get('/delivery-log/:id', async (c) => {
 
 adminOpsRoutes.post('/delivery-log/:id/retry', (c) => {
   const l = get<{ outbox_id: number | null }>('SELECT outbox_id FROM delivery_log WHERE id = ?', [intParam(c, 'id')]);
-  if (!l?.outbox_id || !retryOutbox(l.outbox_id)) throw badRequest('Only failed or cancelled messages can be retried');
+  if (!l?.outbox_id || !retryOutbox(l.outbox_id, true)) throw badRequest('This delivery cannot be retried');
   act(c, 'admin.outbox_retried', String(l.outbox_id));
   platform().defer?.(processQueue());
   return c.json({ ok: true });
@@ -758,6 +758,7 @@ function setMembers(mailboxId: number, members: z.infer<typeof memberSchema>) {
     if (!u || u.kind !== 'person') throw badRequest(`Unknown member ${m.userId}`);
     run('INSERT INTO mailbox_members (mailbox_id, user_id, can_send, created_at) VALUES (?, ?, ?, ?)', [mailboxId, m.userId, m.canSend ? 1 : 0, now()]);
   }
+  run('UPDATE threads SET assigned_to = NULL WHERE user_id = ? AND assigned_to NOT IN (SELECT user_id FROM mailbox_members WHERE mailbox_id = ?)', [mailboxId, mailboxId]);
 }
 
 adminOpsRoutes.get('/shared-mailboxes', (c) => c.json({ mailboxes: all<any>(`SELECT * FROM users WHERE kind = 'shared' ORDER BY email`).map(sharedDto) }));

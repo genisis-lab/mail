@@ -81,7 +81,14 @@ export function parseSearch(q: string, now = Date.now()): SearchPart[] {
   return callEngine<SearchPart[]>(q, (e, ptr, len) => e.wren_search_parse(ptr, len, now));
 }
 
-const like = (s: string) => `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+export const like = (s: string) => `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+
+/** Shared with Email/query. Only shipping mail counts as a package, not an order awaiting shipment. */
+export const searchSql = {
+  deliveredTo: `COALESCE(m.delivered_to, '') LIKE ? ESCAPE '\\'`,
+  filename: `EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.filename LIKE ? ESCAPE '\\')`,
+  hasPackage: `(COALESCE(m.parcel, '') <> '' AND m.parcel NOT LIKE '%"weak":true%')`,
+};
 
 /** Quote a term for FTS5 so user input can't inject operators. */
 export function ftsTerm(word: string, prefix = true): string {
@@ -121,7 +128,7 @@ export function buildSearch(q: string, userId: number, now = Date.now()): SqlFra
         cond(`m.subject LIKE ? ESCAPE '\\'`, t.negate, like(v));
         break;
       case 'deliveredTo':
-        cond(`COALESCE(m.delivered_to, '') LIKE ? ESCAPE '\\'`, t.negate, like(v));
+        cond(searchSql.deliveredTo, t.negate, like(v));
         break;
       case 'category':
         // The parser reads social and forums as updates.
@@ -142,11 +149,10 @@ export function buildSearch(q: string, userId: number, now = Date.now()): SqlFra
         cond('EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id)', t.negate);
         break;
       case 'hasPackage':
-        // Shipping mail (not an order confirmation still waiting for its shipping email).
-        cond(`(COALESCE(m.parcel, '') <> '' AND m.parcel NOT LIKE '%"weak":true%')`, t.negate);
+        cond(searchSql.hasPackage, t.negate);
         break;
       case 'filename':
-        cond(`EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.filename LIKE ? ESCAPE '\\')`, t.negate, like(v));
+        cond(searchSql.filename, t.negate, like(v));
         break;
       case 'unread':
         cond('m.is_read = 0', t.negate);

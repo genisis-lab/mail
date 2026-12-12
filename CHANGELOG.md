@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased
+## v0.6.0 — Outbox, follow-ups and shared inboxes
+
+**Outbox and Undo Send.** See which messages are queued, sending or failed.
+Stop an eligible send to edit the draft, or retry a failed delivery. Messages queued
+offline stay on that device. If the device can't save a message, the editor stays
+open. An administrator can't retry a send you withdrew, and a delayed network retry
+can no longer recreate a send after you discard its draft.
+
+**Waiting for replies and pins.** Set a reminder while composing. It starts when
+the message goes out. Check Waiting for replies to see upcoming and overdue
+follow-ups, or pin a conversation to keep it at the top of the inbox.
+
+**Work together.** Assign conversations in a shared mailbox, write internal notes
+and resolve a conversation until the next reply. Wren warns you if a teammate
+has already replied to the same message.
+
+**Repeating sends.** Schedule a personal message to repeat daily, weekly or
+monthly in your time zone. Scheduled shows the next copy. Cancel it to stop the
+series. Set up repeats while online with a regular, unencrypted message.
+
+**Search and calendar.** Search Options keeps terms it doesn't edit, including
+exclusions. Searches containing a percent sign work again. Calendar cancellations
+reach mail apps even when the sender left out the dates.
 
 **Wren as an installed app.** On Android and in desktop Chrome and Edge, the installed
 app is in the system share sheet: sharing a photo, file, link or text opens a new message
@@ -11,7 +33,9 @@ one message have **Archive** and **Mark as read** buttons that work without open
 (Safari on iPhone and iPad supports none of these for web apps.)
 
 **All Inboxes.** With several accounts signed in, All Inboxes at the top of the sidebar
-lists every account's inbox together, newest first; a conversation opens in its account.
+lists mail across accounts. Filter by account or unread status, search those
+inboxes, load older conversations or retry one account that failed to load.
+Each conversation opens in its own account.
 
 **Storage and search.** Settings → General shows how much of your storage is used, with
 a warning when it's nearly full. Search results highlight the words you searched for.
