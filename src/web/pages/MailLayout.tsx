@@ -449,15 +449,25 @@ function SearchBar() {
   const current = combined ? filters.get('q') ?? '' : searchFromPath(location.pathname);
   const [q, setQ] = useState(current);
   const [advanced, setAdvanced] = useState(false);
-  useEffect(() => setQ(current), [current, combined]);
+  const submitted = useRef<{ query: string; combined: boolean } | null>(null);
+  useEffect(() => {
+    // Navigation can finish after the user starts typing the next search. Only
+    // replace the input for a different navigation (e.g. Back or a saved search).
+    const pending = submitted.current;
+    submitted.current = null;
+    if (pending?.query !== current || pending.combined !== combined) setQ(current);
+  }, [current, combined]);
 
   const go = (query: string) => {
     const t = query.trim();
+    if (!t && !combined) return;
+    submitted.current = t === current ? null : { query: t, combined };
+    setQ(t);
     if (combined) {
       if (t) filters.set('q', t);
       else filters.delete('q');
       navigate({ pathname: '/all-inboxes', search: filters.toString() });
-    } else if (t) navigate(`/search/${encodeURIComponent(t)}`);
+    } else navigate(`/search/${encodeURIComponent(t)}`);
   };
 
   return (
@@ -498,7 +508,7 @@ function SearchBar() {
           <SlidersHorizontal className="size-5" />
         </IconButton>
       </form>
-      {advanced && <AdvancedSearch initial={q} combined={combined} onClose={() => setAdvanced(false)} onSearch={(query) => (setAdvanced(false), setQ(query), go(query))} />}
+      {advanced && <AdvancedSearch initial={q} combined={combined} onClose={() => setAdvanced(false)} onSearch={(query) => (setAdvanced(false), go(query))} />}
     </div>
   );
 }

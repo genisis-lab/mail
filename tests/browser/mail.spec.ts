@@ -46,6 +46,11 @@ test('set up a mailbox, sign in, and reopen an autosaved draft', async ({ page, 
     for (const token of ['is:unread', 'newer_than:7d', 'filename:pdf', '-has:attachment', 'from:alex@example.test']) {
       await expect(search).toHaveValue(new RegExp(token));
     }
+    await expect(login).toHaveURL(/filename%3Apdf/);
+    await login.goBack();
+    await expect(search).toHaveValue('50% off');
+    await login.goForward();
+    await expect(search).toHaveValue(/is:unread/);
     await login.getByRole('button', { name: 'Clear search' }).click();
     await login.getByRole('button', { name: 'Compose', exact: true }).click();
     const subject = login.getByLabel('Subject', { exact: true });
