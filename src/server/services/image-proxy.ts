@@ -55,7 +55,7 @@ const decodeEntities = (s: string) =>
     .replace(/&gt;/g, '>')
     .replace(/&amp;/g, '&');
 
-/** The remote pictures in an email's HTML (img src, background, CSS url()). */
+/** The remote pictures in an email's HTML, including the Mac reader's responsive images. */
 export function remoteImages(html: string): string[] {
   const text = decodeEntities(html);
   const found = new Set<string>();
@@ -63,8 +63,22 @@ export function remoteImages(html: string): string[] {
     const u = raw ? normalizeImageUrl(raw) : null;
     if (u) found.add(u);
   };
-  for (const m of text.matchAll(/\b(?:src|background)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) add(m[1] ?? m[2] ?? m[3]);
+  for (const m of text.matchAll(/\b(?:src|background|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) add(m[1] ?? m[2] ?? m[3]);
   for (const m of text.matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/gi)) add(m[2]);
+  // Prioritize ordinary sources above when the message hits the picture limit.
+  // A comma inside a URL (including data:) is part of it, not a new candidate.
+  for (const m of text.matchAll(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    const candidates = m[1] ?? m[2] ?? m[3];
+    const token = /[^\s,]\S*/g;
+    for (let entry; (entry = token.exec(candidates)); ) {
+      add(entry[0].replace(/,+$/, ''));
+      if (!entry[0].endsWith(',')) {
+        const comma = candidates.indexOf(',', token.lastIndex); // skip the width or density
+        if (comma === -1) break;
+        token.lastIndex = comma + 1;
+      }
+    }
+  }
   return [...found].slice(0, MAX_IMAGES);
 }
 

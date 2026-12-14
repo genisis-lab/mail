@@ -87,6 +87,33 @@ Signed in with your password`;
     expect(findOneTimeCode('Welcome to the 2026 conference', 'See you in 2026! Use code SAVE20 at checkout.')).toBeNull();
   });
 
+  it.each([
+    ['Order confirmation #817299', 'We charged the card ending in 4821.'],
+    ['Security alert', 'New sign-in from device 123456. Call 800-555-0199 if this wasn’t you.'],
+    ['Verify your email', 'Click https://example.com/verify/847193 to confirm.'],
+    ['Your verification code', 'No code was requested. Reference number: 391742.'],
+    ['Your verification code', 'Your verification code\nRequest ID: 562201.'],
+    ['Re: Sign-in', '> Your code is 123456'],
+    ['Login failed', 'Error code: 190482. Contact support.'],
+    ['Sale ends soon', 'Use promo code 632814 at checkout.'],
+    ['Your code', 'ZIP code: 12345. Call us at 123-456-7890.'],
+    ['Account security', 'Verification code: 123-456-7890'],
+    ['Sign-in notification', 'You signed in on 2026-11-15.'],
+  ])('does not offer unrelated numbers in %s', (subject, body) => {
+    expect(findOneTimeCode(subject, body)).toBeNull();
+  });
+
+  it.each([
+    ['Sign-in attempt #432101', 'Device 9783. Your verification code is: 012 345.', '012345'],
+    ['Your sign-in code', '847193\nThis code expires in 10 minutes.', '847193'],
+    ['Verify your email', 'Enter 003921 to verify your email.', '003921'],
+    ['Code: 4391', 'Do not share this with anyone.', '4391'],
+    ['Your code to unlock the admin panel', 'Enter this code there:\n\n981762\n\nThe code works once.', '981762'],
+    ['Welcome', 'OTP: 831-992', '831992'],
+  ])('keeps a genuine code in %s', (subject, body, code) => {
+    expect(findOneTimeCode(subject, body)).toBe(code);
+  });
+
   it('offers the code in the list, the message and the notification', async () => {
     const id = await receive({ from: 'Whop <no-reply@whop.example>', subject: '980708 is your Whop sign-in code', body: 'Use this code to sign in to your Whop account.' });
     expect(msg(id).otp).toBe('980708');

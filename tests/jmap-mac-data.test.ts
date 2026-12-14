@@ -98,6 +98,13 @@ describe('Email properties', () => {
     expect(f).toMatchObject({ code: '482913', authResults: { spf: 'pass', dkim: 'fail' }, spamScore: 2.5, deliveredTo: 'admin@wren.test', muted: true, followUpAt: '2030-01-02T03:04:05Z' });
   });
 
+  it('repairs old false codes even when a Mac only requests the inbox properties', async () => {
+    const { row, jid } = await receive({ subject: 'Order confirmation', html: '<p>Order number 812345</p>' });
+    run("UPDATE messages SET otp = '812345' WHERE id = ?", [row.id]);
+    expect((await getEmail(jid, ['subject', 'preview', 'code'])).code).toBeNull();
+    expect(get<{ otp: string | null }>('SELECT otp FROM messages WHERE id = ?', [row.id])?.otp).toBeNull();
+  });
+
   it('flag mail that claims to be from this server and failed every check', async () => {
     const { row, jid } = await receive({ subject: 'Spoof', from: 'Boss <boss@wren.test>' });
     run(`UPDATE messages SET auth_results = ?, source = 'smtp' WHERE id = ?`, [JSON.stringify({ spf: 'fail', dkim: 'fail' }), row.id]);

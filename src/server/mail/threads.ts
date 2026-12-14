@@ -244,16 +244,16 @@ function attachmentsFor(messageIds: number[]): Map<number, AttachmentInfo[]> {
   return map;
 }
 
+/** Recheck cached codes for webmail and JMAP. Even before loadBody, large
+ * messages keep a text prefix longer than the detector's search window. */
+export function messageCode(r: { id: number; direction: string; subject: string; otp: string | null; text_body: string | null; html_body: string | null }): string | null {
+  if (r.direction !== 'in' || !r.otp) return null;
+  const code = findOneTimeCode(r.subject, r.text_body ?? (r.html_body ? htmlToText(r.html_body) : null));
+  if (code !== r.otp) run('UPDATE messages SET otp = ? WHERE id = ?', [code, r.id]);
+  return code;
+}
+
 export function toDetail(r: any, atts: AttachmentInfo[], labels: number[]): MessageDetail {
-  // Bodies have been loaded before serializing details. Repair codes cached by
-  // older detectors when a message is opened, including HTML-only messages.
-  if (r.direction === 'in' && r.otp) {
-    const code = findOneTimeCode(r.subject, r.text_body ?? (r.html_body ? htmlToText(r.html_body) : null));
-    if (code !== r.otp) {
-      run('UPDATE messages SET otp = ? WHERE id = ?', [code, r.id]);
-      r.otp = code;
-    }
-  }
   return {
     id: r.id,
     threadId: r.thread_id,
@@ -293,7 +293,7 @@ export function toDetail(r: any, atts: AttachmentInfo[], labels: number[]): Mess
     unsubscribed: !!r.unsubscribed,
     hasInvite: atts.some((a) => /^(text\/calendar|application\/ics)\b/i.test(a.contentType) || /\.ics$/i.test(a.filename)),
     rsvp: r.rsvp ?? null,
-    code: r.direction === 'in' ? r.otp ?? null : null,
+    code: messageCode(r),
     spoofWarning: spoofed(r),
     images: signedImages(r.html_body),
     privateLink: r.private_link ? JSON.parse(r.private_link) : null,

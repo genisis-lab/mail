@@ -16,7 +16,7 @@ import { saveDraft } from '../mail/send.js';
 import { HOLD_MESSAGE, onLegalHold, purgeMessages } from '../mail/store.js';
 import { rememberSenders } from '../mail/sender-verdicts.js';
 import { cleanMessageId, formatAddr, normalizeEmail } from '../lib/addr.js';
-import { PRIVATE_LINK, spoofed, WAITING } from '../mail/threads.js';
+import { messageCode, PRIVATE_LINK, spoofed, WAITING } from '../mail/threads.js';
 import { proxyOn, signedImages, IMAGE_PATH, normalizeImageUrl } from '../services/image-proxy.js';
 import { TEAM_LABEL } from '../services/team.js';
 import { inviteFor } from '../services/calendar.js';
@@ -298,7 +298,7 @@ function wrenDetails(r: any, props: Set<string>, base: string): Record<string, u
   set('draftFollowUpAt', () => (r.draft_follow_up_at ? utcDate(r.draft_follow_up_at) : null));
   set('followUpAt', () => (r.thread_follow_up_at ? utcDate(r.thread_follow_up_at) : null));
   set('nudged', () => r.nudged_at !== null && r.nudged_at !== undefined);
-  set('code', () => (r.direction === 'in' ? (r.otp ?? null) : null));
+  set('code', () => messageCode(r));
   set('spoofWarning', () => spoofed(r));
   set('authResults', () => {
     try {
