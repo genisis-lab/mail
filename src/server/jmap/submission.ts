@@ -12,9 +12,11 @@ import { sha256 } from '../lib/crypto.js';
 import { textToHtml } from '../mail/compose.js';
 import { htmlToText } from '../mail/parse.js';
 import { setPrivate } from '../mail/private.js';
+import { personalOutbox } from '../mail/personal-outbox.js';
+import { recurrenceSchema } from '../mail/recurrence.js';
 import { cancelSend, sendDraft } from '../mail/send.js';
 import { getPrefs, identities, savePrefs } from '../services/users.js';
-import { emailSet, loadRows } from './email.js';
+import { emailSet, loadRows, reminderDate } from './email.js';
 import { MethodError, SetError, asSetError } from './errors.js';
 import { emailId, threadId } from './ids.js';
 import { CAP, checkSetSize, getIds, isObject, method, pick, resolveId, getProperties, type JmapContext } from './request.js';
@@ -187,7 +189,7 @@ function holdUntil(envelope: unknown): number | null {
 function submissionRows(userId: number, where = '', params: unknown[] = []): SubmissionRow[] {
   const rows = all<any>(
     `SELECT o.id, o.message_id, o.mail_from, o.recipients, o.status, o.last_error, o.created_at, o.updated_at,
-            m.id AS m_id, m.thread_id AS m_thread_id, m.created_at AS m_created_at, m.jmap_rev AS m_jmap_rev, m.send_at AS m_send_at, m.to_json, m.cc_json, m.bcc_json,
+            m.id AS m_id, m.thread_id AS m_thread_id, m.created_at AS m_created_at, m.jmap_rev AS m_jmap_rev, m.send_at AS m_send_at, json_extract(m.recurrence, '$.frequency') AS recurrence, m.to_json, m.cc_json, m.bcc_json,
             t.created_at AS t_created_at
        FROM outbox o JOIN messages m ON m.id = o.message_id JOIN threads t ON t.id = m.thread_id
       WHERE o.user_id = ? AND o.kind IN ('user','api') ${where}
@@ -197,7 +199,7 @@ function submissionRows(userId: number, where = '', params: unknown[] = []): Sub
   return rows.map((r) => ({ ...r, m: { id: r.m_id, thread_id: r.m_thread_id, created_at: r.m_created_at, jmap_rev: r.m_jmap_rev, send_at: r.m_send_at } }));
 }
 
-type SubmissionRow = OutboxRow & { m: any; t_created_at: number; to_json: string; cc_json: string; bcc_json: string };
+type SubmissionRow = OutboxRow & { recurrence: string | null; m: any; t_created_at: number; to_json: string; cc_json: string; bcc_json: string };
 
 function submission(r: SubmissionRow, identityIds: Map<string, string>) {
   // A job that ran out of recipients (all delivered or failed) still reports the email's.
@@ -228,13 +230,32 @@ const submissionState = (userId: number) => {
 
 const SUBMISSION_PROPS = ['identityId', 'emailId', 'threadId', 'envelope', 'sendAt', 'undoStatus', 'deliveryStatus', 'dsnBlobIds', 'mdnBlobIds'];
 
+method('Outbox/get', CAP.wren, (args, ctx) => {
+  if (!ctx.canSend) throw new MethodError('forbidden', 'You can read this shared mailbox, but not send from it');
+  const before = args.before;
+  if (before != null && (typeof before !== 'string' || !/^S[1-9]\d{0,14}$/.test(before))) {
+    throw new MethodError('invalidArguments', 'before is a submission id');
+  }
+  const { rows, next } = personalOutbox(ctx.user.id, before ? Number(before.slice(1)) : null);
+  const list = rows.map((r) => ({
+    id: `S${r.job}`, emailId: emailId(r), threadId: threadId({ id: r.thread_id, created_at: r.threadCreated }),
+    subject: r.subject, sender: r.sender, status: r.status, error: r.error,
+    nextAttempt: utcDate(r.nextAttempt), recurrence: r.recurrence, canStop: !!r.canStop,
+  }));
+  return { accountId: ctx.accountId, list, next: next ? `S${next}` : null };
+});
+
 method('EmailSubmission/get', CAP.submission, (args, ctx) => {
   const wanted = getIds(args, ctx, true);
-  const props = getProperties(args, SUBMISSION_PROPS);
+  const wren = ctx.using.has(CAP.wren);
+  const props = getProperties(args, wren ? [...SUBMISSION_PROPS, 'recurrence'] : SUBMISSION_PROPS);
   const numeric = (wanted ?? []).map((id) => /^S(\d+)$/.exec(id)?.[1]).filter(Boolean).map(Number);
   const rows = wanted ? (numeric.length ? submissionRows(ctx.user.id, `AND o.id IN ${IN_LIST}`, [listParam(numeric)]) : []) : submissionRows(ctx.user.id);
   const idMap = identityIds(ctx.user.id);
-  const list = rows.map((r) => submission(r, idMap));
+  const list = rows.map((r) => ({
+    ...submission(r, idMap),
+    ...(wren ? { recurrence: r.status === 'queued' ? r.recurrence : null } : {}),
+  }));
   const found = new Set(list.map((s) => s.id));
   return {
     accountId: ctx.accountId,
@@ -250,8 +271,12 @@ method('EmailSubmission/changes', CAP.submission, () => {
 
 method('EmailSubmission/query', CAP.submission, (args, ctx) => {
   const idMap = identityIds(ctx.user.id);
-  let list = submissionRows(ctx.user.id).map((r) => submission(r, idMap));
   const f = isObject(args.filter) ? args.filter : {};
+  // Long-running schedules can be older than the newest 500 deliveries.
+  const rows = f.undoStatus === 'pending'
+    ? submissionRows(ctx.user.id, "AND o.status = 'queued' AND m.send_at > ?", [now()])
+    : submissionRows(ctx.user.id);
+  let list = rows.map((r) => submission(r, idMap));
   if (Array.isArray(f.emailIds)) list = list.filter((s) => (f.emailIds as string[]).includes(s.emailId));
   if (Array.isArray(f.threadIds)) list = list.filter((s) => (f.threadIds as string[]).includes(s.threadId));
   if (Array.isArray(f.identityIds)) list = list.filter((s) => s.identityId && (f.identityIds as string[]).includes(s.identityId));
@@ -277,6 +302,7 @@ method('EmailSubmission/queryChanges', CAP.submission, () => {
 /** Wren's send errors, as the SetError types RFC 8621 7.5 names. */
 function sendError(err: unknown): SetError {
   const msg = (err as Error)?.message ?? '';
+  if ((err as { code?: string }).code === 'team_reply') return new SetError('teamReply', msg);
   const status = (err as { status?: number }).status;
   if ((err as { code?: string }).code === 'send_paused') return new SetError('forbiddenToSend', msg);
   if (/at least one recipient/i.test(msg)) return new SetError('noRecipients', msg);
@@ -301,6 +327,14 @@ async function createSubmission(ctx: JmapContext, obj: Record<string, any>): Pro
   if (row.folder !== 'drafts') throw new SetError('invalidEmail', 'Only drafts can be sent', { properties: ['emailId'] });
   if (obj.sendAt !== undefined && obj.sendAt !== null) throw new SetError('invalidProperties', 'The server sets sendAt; hold the message with HOLDUNTIL or HOLDFOR', { properties: ['sendAt'] });
   const hold = holdUntil(obj.envelope);
+  const repeat = recurrenceSchema.nullish().safeParse(obj.recurrence);
+  if (!repeat.success || (repeat.data && (!ctx.using.has(CAP.wren) || !hold || hold <= now() + 30_000))) {
+    throw new SetError('invalidProperties', 'Repeating mail needs Wren, a future send, a frequency and a time zone', { properties: ['recurrence'] });
+  }
+  const followUpAt = reminderDate(ctx, obj.followUpAt, 'followUpAt');
+  if (followUpAt != null && followUpAt <= (hold ?? now())) {
+    throw new SetError('invalidProperties', 'Choose a reminder after the message will be sent', { properties: ['followUpAt'] });
+  }
   // Wren's extension: send it as a private link that works for 1, 7 or 30 days, like the web's compose option.
   const days = (obj.privateLinkDays ?? null) as number | null;
   if (days !== null && (!ctx.using.has(CAP.wren) || ![1, 7, 30].includes(days))) {
@@ -327,7 +361,7 @@ async function createSubmission(ctx: JmapContext, obj: Record<string, any>): Pro
   let res: { sendAt: number };
   try {
     // Over 30 seconds away it's a scheduled send; a shorter hold waits like undo send does.
-    res = await sendDraft(userId, row.id, { sendAt: hold, undoSeconds: hold ? Math.ceil(Math.max(0, hold - now()) / 1000) : 0, kind: 'user', sentBy: ctx.actor.id });
+    res = await sendDraft(userId, row.id, { sendAt: hold, recurrence: repeat.data, followUpAt, confirmTeamReply: ctx.using.has(CAP.wren) && obj.confirmTeamReply === true, undoSeconds: hold ? Math.ceil(Math.max(0, hold - now()) / 1000) : 0, kind: 'user', sentBy: ctx.actor.id });
   } catch (err) {
     throw sendError(err);
   }
@@ -364,6 +398,7 @@ method('EmailSubmission/set', CAP.submission, async (args, ctx) => {
   for (const [rawId, patch] of Object.entries<Record<string, unknown>>(args.update ?? {})) {
     const id = String(resolveId(ctx, rawId));
     try {
+      if (!ctx.canSend) throw new SetError('forbidden', 'You can read this shared mailbox, but not cancel delivery');
       const n = /^S(\d+)$/.exec(id)?.[1];
       const r = n ? submissionRows(userId, 'AND o.id = ?', [Number(n)])[0] : undefined;
       if (!r) throw new SetError('notFound', 'No such submission');

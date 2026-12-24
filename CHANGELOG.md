@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased
+## v0.6.0 — Outbox, follow-ups and shared inboxes
+
+**Outbox and Undo Send.** See which messages are queued, sending or failed.
+Stop an eligible send to edit the draft, or retry a failed delivery. Messages queued
+offline stay on that device. If the device can't save a message, the editor stays
+open. An administrator can't retry a send you withdrew, and a delayed network retry
+can no longer recreate a send after you discard its draft.
+
+**Waiting for replies and pins.** Set a reminder while composing. It starts when
+the message goes out. Check Waiting for replies to see upcoming and overdue
+follow-ups, or pin a conversation to keep it at the top of the inbox.
+
+**Work together.** Assign conversations in a shared mailbox, write internal notes
+and resolve a conversation until the next reply. Wren warns you if a teammate
+has already replied to the same message.
+
+**Repeating sends.** Schedule a personal message to repeat daily, weekly or
+monthly in your time zone. Scheduled shows the next copy. Cancel it to stop the
+series. Set up repeats while online with a regular, unencrypted message.
+
+**Search and calendar.** Search Options keeps terms it doesn't edit, including
+exclusions. Searches containing a percent sign work again. Calendar cancellations
+reach mail apps even when the sender left out the dates.
 
 **Wren as an installed app.** On Android and in desktop Chrome and Edge, the installed
 app is in the system share sheet: sharing a photo, file, link or text opens a new message
@@ -11,10 +33,18 @@ one message have **Archive** and **Mark as read** buttons that work without open
 (Safari on iPhone and iPad supports none of these for web apps.)
 
 **All Inboxes.** With several accounts signed in, All Inboxes at the top of the sidebar
-lists every account's inbox together, newest first; a conversation opens in its account.
+lists mail across accounts. Filter by account or unread status, search those
+inboxes, load older conversations or retry one account that failed to load.
+Each conversation opens in its own account.
 
 **Storage and search.** Settings → General shows how much of your storage is used, with
 a warning when it's nearly full. Search results highlight the words you searched for.
+
+**Search reads the same everywhere.** Searches are read by the same parser as Wren for Mac
+(built from Rust to WebAssembly), so a search finds the same mail in both. Dates can also be
+written as Gmail writes them (`before:11/05/2026`, month first), a day that doesn't exist
+(`2026/02/30`) is no longer moved to the next month, and dates other than these and ISO 8601
+times aren't read as dates any more.
 
 **More for mail apps (JMAP).** Contacts over JMAP (RFC 9610, read only): your saved
 contacts and the people you've written to, for address suggestions. Wren's own extension
@@ -34,9 +64,11 @@ panel in the Mac app with their account password (never the app password) and on
 step: an authenticator code, approval on the web by typing the number the app shows (from
 a browser signed in with two factors), or a code sent to their confirmed recovery email.
 The unlock lasts 15 minutes of use and an hour at most, works only with that app password,
-and reaches only people, invitations, the mail queue, the overview and the audit log. Role
-checks, helpdesk limits and the admin IP allowlist apply as on the web; actions are audited
-as coming from the app, and unlocks show in sign-in activity. Waiting requests show at the
+and reaches the whole admin panel, as on the web: people, domains, providers, settings,
+logs, backups and the rest. Role checks, helpdesk limits, the admin IP allowlist and the
+owner's own steps (the encryption key, restores) apply as on the web; actions are audited
+as coming from the app, and unlocks show in sign-in activity. Exports leave unlocks out, and
+a restore ends them, as it signs every browser out. Waiting requests show at the
 top of the web app for admins, and on the new `/approve` page. See docs/jmap.md.
 
 **Remote content stays blocked.** Several ways a message could still load a picture from

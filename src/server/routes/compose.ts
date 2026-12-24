@@ -1,10 +1,12 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Context } from 'hono';
-import { badRequest, forbidden, notFound } from '../lib/http.js';
+import { badRequest, forbidden, HttpError, notFound } from '../lib/http.js';
 import { get } from '../db/index.js';
 import { cancelSend, composeTemplate, deleteDraft, saveDraft, sendDraft, sendDirect, sendNow, storeUpload } from '../mail/send.js';
+import { recurrenceSchema } from '../mail/recurrence.js';
 import { processQueue } from '../mail/outbound.js';
+import { personalOutbox } from '../mail/personal-outbox.js';
 import { getMessage } from '../mail/threads.js';
 import { body, intParam, type AppEnv } from '../http/context.js';
 
@@ -25,6 +27,7 @@ const draftSchema = z.object({
   attachments: z.array(z.number().int().positive()).max(100).optional(),
   replyToId: z.number().int().positive().nullable().optional(),
   forwardOfId: z.number().int().positive().nullable().optional(),
+  followUpAt: z.number().int().positive().max(8640000000000000).nullable().optional(),
   // Send as a private link that stops working after a day, a week or a month.
   privateDays: z.union([z.literal(1), z.literal(7), z.literal(30)]).nullable().optional(),
 });
@@ -33,6 +36,17 @@ async function draftResponse(userId: number, id: number) {
   const m = await getMessage(userId, id);
   return { id, threadId: m?.threadId, attachments: m?.attachments ?? [] };
 }
+
+composeRoutes.get('/outbox', (c) => {
+  sendOptions(c);
+  const before = c.req.query('before');
+  if (before !== undefined && !/^[1-9]\d{0,14}$/.test(before)) throw badRequest('Invalid Outbox cursor');
+  const { rows, next } = personalOutbox(c.get('user').id, before ? Number(before) : null);
+  const items = rows.map(({ job, id, thread_id, sender, subject, status, error, nextAttempt, recurrence, canStop }) => ({
+    job, id, threadId: thread_id, sender, subject, status, error, nextAttempt, recurrence, canStop: !!canStop,
+  }));
+  return c.json({ items, next });
+});
 
 composeRoutes.get('/template', async (c) => {
   const user = c.get('user');
@@ -78,31 +92,75 @@ function sendOptions(c: Context<AppEnv>) {
 composeRoutes.post('/drafts/:id/send', async (c) => {
   const user = c.get('user');
   const opts = sendOptions(c);
-  const { sendAt } = await body(c, z.object({ sendAt: z.number().int().nullable().optional() }));
-  const res = await sendDraft(user.id, intParam(c, 'id'), { sendAt: sendAt ?? null, ...opts });
+  const { sendAt, recurrence, confirmTeamReply } = await body(c, z.object({ recurrence: recurrenceSchema.nullish(), confirmTeamReply: z.boolean().optional(), sendAt: z.number().int().nullable().optional() }));
+  const res = await sendDraft(user.id, intParam(c, 'id'), { sendAt: sendAt ?? null, recurrence, confirmTeamReply, ...opts });
   return c.json(res);
 });
+
+// Concurrent retries can arrive while the original request is saving a draft or writing the raw file.
+// Coalesce them until the database receipt is committed. The map holds no message content.
+type SendResult = Awaited<ReturnType<typeof sendDraft>> | { error: string; code: string; draftId: number };
+const pendingSends = new Map<string, Promise<SendResult>>();
 
 /** Save + send in one call. */
 composeRoutes.post('/send', async (c) => {
   const user = c.get('user');
   const opts = sendOptions(c);
-  const input = await body(c, draftSchema.extend({ draftId: z.number().int().positive().nullable().optional(), sendAt: z.number().int().nullable().optional() }));
-  const id = await saveDraft(user.id, { ...input, id: input.draftId ?? null });
-  const res = await sendDraft(user.id, id, { sendAt: input.sendAt ?? null, ...opts });
-  return c.json(res);
+  const input = await body(c, draftSchema.extend({
+    recurrence: recurrenceSchema.nullish(),
+    confirmTeamReply: z.boolean().optional(),
+    clientSendId: z.string().min(12).max(80).optional(),
+    draftId: z.number().int().positive().nullable().optional(),
+    sendAt: z.number().int().nullable().optional(),
+  }));
+  const clientSendId = input.clientSendId ? `${opts.sentBy}:${input.clientSendId}` : undefined;
+  // Check before saving so reconnecting can't recreate a message the sender already withdrew.
+  if (clientSendId) {
+    const prior = get<{ id: number | null; status: string; sendAt: number | null }>(
+      `SELECT o.message_id AS id, COALESCE(o.status, r.final_status) AS status, o.next_attempt_at AS sendAt
+        FROM send_receipts r LEFT JOIN outbox o ON o.id = r.outbox_id
+        WHERE r.user_id = ? AND r.client_send_id = ?`,
+      [user.id, clientSendId],
+    );
+    if (prior) return c.json({ ...prior, undoUntil: null, alreadyQueued: true });
+  }
+  const submit = async (): Promise<SendResult> => {
+    const id = await saveDraft(user.id, { ...input, id: input.draftId ?? null });
+    try {
+      return await sendDraft(user.id, id, { clientSendId, recurrence: input.recurrence, sendAt: input.sendAt ?? null, confirmTeamReply: input.confirmTeamReply, ...opts });
+    } catch (error) {
+      if (error instanceof HttpError && error.code === 'team_reply') return { error: error.message, code: error.code, draftId: id };
+      throw error;
+    }
+  };
+  const key = clientSendId && `${user.id}:${clientSendId}`;
+  const request = (key && pendingSends.get(key)) || submit();
+  if (key) pendingSends.set(key, request);
+  try {
+    const result = await request;
+    return 'error' in result ? c.json(result, 409) : c.json(result);
+  } finally {
+    if (key && pendingSends.get(key) === request) pendingSends.delete(key);
+  }
 });
 
 /** Undo send / cancel a scheduled send: the message becomes a draft again. */
 composeRoutes.post('/messages/:id/cancel', async (c) => {
+  sendOptions(c);
   const user = c.get('user');
   const id = intParam(c, 'id');
+  const expected = c.req.query('job');
+  if (expected !== undefined && !get(
+    "SELECT 1 FROM outbox WHERE id = ? AND message_id = ? AND user_id = ? AND status = 'queued'",
+    [Number(expected) || 0, id, user.id],
+  )) throw badRequest('This send is no longer queued. Refresh Outbox.');
   if (!(await cancelSend(user.id, id))) throw badRequest('Too late — the message has already been sent');
   return c.json({ draftId: id });
 });
 
 /** Send now: skip the rest of the undo-send wait. */
 composeRoutes.post('/messages/:id/send-now', (c) => {
+  sendOptions(c);
   if (!sendNow(c.get('user').id, intParam(c, 'id'))) throw badRequest('This message is no longer waiting to send');
   void processQueue();
   return c.json({ ok: true });

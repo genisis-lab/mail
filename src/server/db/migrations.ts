@@ -924,6 +924,113 @@ export const migrations: string[] = [
   );
   CREATE INDEX idx_admin_unlocks_user ON admin_unlocks(user_id);
   `,
+  // 34: mail apps hear about what Wren's extra Email properties show (inbox tab, nudged, mute and
+  //     follow-up on the thread, a private link) and a label's colour. jmap_touch is bumped to make an
+  //     email change when something outside its own row does; each message gets its own change row.
+  `
+  ALTER TABLE messages ADD COLUMN jmap_touch INTEGER NOT NULL DEFAULT 0;
+  DROP TRIGGER IF EXISTS jmap_message_update;
+  ${jmapMessageUpdate(true)}
+  CREATE TRIGGER jmap_thread_touch AFTER UPDATE OF muted, follow_up_at ON threads
+    WHEN OLD.muted IS NOT NEW.muted OR OLD.follow_up_at IS NOT NEW.follow_up_at BEGIN
+    UPDATE messages SET jmap_touch = jmap_touch + 1 WHERE thread_id = NEW.id;
+  END;
+  CREATE TRIGGER jmap_private_link_add AFTER INSERT ON private_links BEGIN
+    UPDATE messages SET jmap_touch = jmap_touch + 1 WHERE id = NEW.message_id;
+  END;
+  CREATE TRIGGER jmap_private_link_remove AFTER DELETE ON private_links BEGIN
+    UPDATE messages SET jmap_touch = jmap_touch + 1 WHERE id = OLD.message_id;
+  END;
+  DROP TRIGGER IF EXISTS jmap_mailbox_update;
+  ${jmapMailboxUpdate()}
+  `,
+  // 35: a sender's Undo is final. An older cancellation is retryable only if it was
+  // unambiguously administrative and has not been replaced by another submission.
+  `
+  ALTER TABLE outbox ADD COLUMN cancelled_by TEXT CHECK (cancelled_by IN ('sender','admin'));
+  UPDATE outbox SET cancelled_by = CASE
+    WHEN message_id IS NULL THEN 'admin'
+    WHEN id = (SELECT MAX(o.id) FROM outbox o WHERE o.message_id = outbox.message_id)
+      AND EXISTS (SELECT 1 FROM messages m WHERE m.id = outbox.message_id AND m.folder <> 'drafts'
+        AND m.status = 'cancelled' AND m.last_error = 'Cancelled by administrator') THEN 'admin'
+    ELSE 'sender' END
+  WHERE status = 'cancelled';
+  -- Previously an unexpected queue error could leave a terminal failure displayed as sending.
+  UPDATE messages AS m SET status = 'failed', is_scheduled = 0, last_error = o.last_error
+    FROM outbox AS o
+    WHERE o.message_id = m.id AND o.status = 'failed' AND m.status IN ('sending','queued')
+      AND NOT EXISTS (SELECT 1 FROM outbox newer WHERE newer.message_id = m.id AND newer.id > o.id);
+  `,
+  // 36: A pin belongs to the whole conversation. A draft's reminder only
+  // becomes active after a successful send, so undo and failed deliveries don't nudge.
+  `
+  ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE messages ADD COLUMN draft_follow_up_at INTEGER;
+  CREATE TRIGGER jmap_pin_touch AFTER UPDATE OF pinned ON threads
+    WHEN OLD.pinned IS NOT NEW.pinned BEGIN
+    UPDATE messages SET jmap_touch = jmap_touch + 1 WHERE thread_id = NEW.id;
+  END;
+  CREATE TRIGGER activate_reminder AFTER UPDATE OF status ON messages
+    WHEN NEW.status = 'sent' AND OLD.status <> 'sent' AND NEW.draft_follow_up_at IS NOT NULL BEGIN
+    UPDATE threads SET follow_up_at = NEW.draft_follow_up_at, follow_up_since = NEW.date WHERE id = NEW.thread_id;
+    UPDATE messages SET draft_follow_up_at = NULL WHERE id = NEW.id;
+  END;
+  `,
+  // 37: Shared mailbox triage. Keep internal notes out of messages, MIME, previews and searches.
+  `
+  ALTER TABLE threads ADD COLUMN assigned_to INTEGER REFERENCES users(id) ON DELETE SET NULL;
+  ALTER TABLE threads ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE thread_notes (
+    id INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    author_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX idx_thread_notes ON thread_notes(thread_id, id);
+  CREATE TRIGGER jmap_team_touch AFTER UPDATE OF assigned_to, resolved ON threads
+    WHEN OLD.assigned_to IS NOT NEW.assigned_to OR OLD.resolved <> NEW.resolved BEGIN
+    UPDATE messages SET jmap_touch = jmap_touch + 1 WHERE thread_id = NEW.id;
+  END;
+  `,
+  // 38: Only the outstanding occurrence owns the rule. A successful send
+  // leaves it pending until the alarm atomically queues the next copy.
+  `
+  ALTER TABLE messages ADD COLUMN recurrence TEXT;
+  CREATE INDEX idx_repeat_sent ON messages(id) WHERE status = 'sent' AND recurrence IS NOT NULL;
+  -- Moving the scheduled message away must not leave an invisible repeating send.
+  CREATE TRIGGER stop_moved_recurrence AFTER UPDATE OF folder ON messages
+    WHEN NEW.recurrence IS NOT NULL AND OLD.folder = 'sent' AND NEW.folder <> 'sent' AND NEW.status <> 'draft' BEGIN
+    UPDATE outbox SET status = 'cancelled', cancelled_by = 'sender', updated_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000
+      WHERE message_id = NEW.id AND status = 'queued';
+    UPDATE messages SET recurrence = NULL, is_scheduled = 0,
+      status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END WHERE id = NEW.id;
+  END;
+  CREATE TRIGGER stop_recurrence AFTER UPDATE OF status ON messages
+    WHEN NEW.recurrence IS NOT NULL AND (NEW.status IN ('draft','cancelled','failed') OR
+      (NEW.status = 'sent' AND NEW.last_error IS NOT NULL)) BEGIN
+    UPDATE messages SET recurrence = NULL WHERE id = NEW.id;
+  END;
+  `,
+  // 39: One browser Send can reach Wren more than once after a dropped connection.
+  `
+  CREATE TABLE send_receipts (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    client_send_id TEXT NOT NULL,
+    outbox_id INTEGER UNIQUE REFERENCES outbox(id) ON DELETE SET NULL,
+    final_status TEXT,
+    removed_at INTEGER,
+    PRIMARY KEY (user_id, client_send_id)
+  );
+  -- Discarding a withdrawn draft deletes its delivery history. Keep just enough
+  -- to prevent a reconnecting device from creating a fresh copy of that send.
+  CREATE TRIGGER retire_send_receipt BEFORE DELETE ON outbox BEGIN
+    UPDATE send_receipts SET final_status = CASE WHEN OLD.status = 'sent' THEN 'sent' ELSE 'cancelled' END,
+      removed_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE outbox_id = OLD.id;
+  END;
+  CREATE INDEX idx_receipt_cleanup ON send_receipts(removed_at) WHERE removed_at IS NOT NULL;
+  CREATE INDEX idx_outbox_personal ON outbox(user_id, id DESC) WHERE status IN ('queued','sending','failed');
+  `,
 ];
 
 /** SQL for one change-log entry: bump the mailbox's counter, then record the change at the new value. */
@@ -949,13 +1056,25 @@ function jmapLive(u: string) {
   return `EXISTS (SELECT 1 FROM users WHERE id = ${u})`;
 }
 
-/** An email changes for mail apps when its folder, flags, keywords or snooze (including its time) do. */
-function jmapMessageUpdate(): string {
+/** A mailbox (label) changes for mail apps when its name, position or colour does. */
+function jmapMailboxUpdate(): string {
   return `
-  CREATE TRIGGER jmap_message_update AFTER UPDATE OF folder, is_read, is_starred, is_important, snoozed_until, keywords ON messages
+  CREATE TRIGGER jmap_mailbox_update AFTER UPDATE OF name, position, color ON labels
+    WHEN (OLD.name IS NOT NEW.name OR OLD.position IS NOT NEW.position OR OLD.color IS NOT NEW.color) AND ${jmapLive('NEW.user_id')} BEGIN
+    ${jmapChange('NEW.user_id', 'Mailbox', `'L' || NEW.id || 'C' || NEW.created_at`, 'u')}
+  END;`;
+}
+
+/** An email changes for mail apps when its folder, flags, keywords, snooze, tab or nudge (or a touch from its thread) do. */
+function jmapMessageUpdate(touch = false): string {
+  // Migration 34 added category, nudged_at and jmap_touch to what counts; before it, the trigger must not name jmap_touch.
+  const cols = touch ? ', category, nudged_at, jmap_touch' : '';
+  const extra = touch ? `\n          OR OLD.category IS NOT NEW.category OR OLD.nudged_at IS NOT NEW.nudged_at OR OLD.jmap_touch IS NOT NEW.jmap_touch` : '';
+  return `
+  CREATE TRIGGER jmap_message_update AFTER UPDATE OF folder, is_read, is_starred, is_important, snoozed_until, keywords${cols} ON messages
     WHEN (OLD.folder IS NOT NEW.folder OR OLD.is_read IS NOT NEW.is_read OR OLD.is_starred IS NOT NEW.is_starred
           OR OLD.is_important IS NOT NEW.is_important OR OLD.snoozed_until IS NOT NEW.snoozed_until
-          OR OLD.keywords IS NOT NEW.keywords)
+          OR OLD.keywords IS NOT NEW.keywords${extra})
      AND OLD.thread_id = NEW.thread_id AND OLD.jmap_rev = NEW.jmap_rev AND ${jmapLive('NEW.user_id')} BEGIN
     ${jmapChange('NEW.user_id', 'Email', jmapEmailId('NEW'), 'u', jmapThreadOf('NEW'))}
   END;`;
@@ -991,10 +1110,7 @@ function jmapTriggers(): string {
   CREATE TRIGGER jmap_mailbox_insert AFTER INSERT ON labels WHEN ${live('NEW.user_id')} BEGIN
     ${jmapChange('NEW.user_id', 'Mailbox', mailboxId('NEW'), 'c')}
   END;
-  CREATE TRIGGER jmap_mailbox_update AFTER UPDATE OF name, position ON labels
-    WHEN (OLD.name IS NOT NEW.name OR OLD.position IS NOT NEW.position) AND ${live('NEW.user_id')} BEGIN
-    ${jmapChange('NEW.user_id', 'Mailbox', mailboxId('NEW'), 'u')}
-  END;
+  ${jmapMailboxUpdate()}
   CREATE TRIGGER jmap_mailbox_delete AFTER DELETE ON labels WHEN ${live('OLD.user_id')} BEGIN
     ${jmapChange('OLD.user_id', 'Mailbox', mailboxId('OLD'), 'd')}
   END;

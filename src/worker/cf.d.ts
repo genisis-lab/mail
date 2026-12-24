@@ -1,6 +1,13 @@
 // Minimal ambient types for the Cloudflare Workers runtime modules used by Wren.
 // (Kept local so the project needs a single tsconfig shared with the DOM build.)
 
+// A WebAssembly module, compiled when the Worker is bundled (Wrangler's CompiledWasm rule; vitest.config.ts does the
+// same for tests).
+declare module '*.wasm' {
+  const module: WebAssembly.Module;
+  export default module;
+}
+
 declare module 'cloudflare:workers' {
   export abstract class DurableObject<Env = unknown> {
     ctx: DurableObjectState;

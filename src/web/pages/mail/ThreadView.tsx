@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Pin,
+  PinOff,
   Archive,
   ArrowLeft,
   CalendarClock,
@@ -49,11 +51,13 @@ import { useHotkeys } from '../../lib/hotkeys';
 import { useLabels, useSession } from '../../lib/session';
 import { useMailbox } from '../../lib/mailbox';
 import { TABS } from './ThreadList';
+import { TeamPanel } from './TeamPanel';
 import { InviteCard } from './InviteCard';
 import { ParcelCard } from './ParcelCard';
 import { PrivateLinkCard } from './PrivateLinkCard';
 import { AttachmentViewer, previewKind } from '../../components/AttachmentViewer';
 import { Avatar } from '../../components/Avatar';
+import { PHONE_COMPOSE } from '../../lib/media';
 import { ComposeForm, ScheduleModal, useCompose, type ComposeInit } from '../../components/Compose';
 import { BlockedImagesBanner, MessageBody } from '../../components/MessageBody';
 import { useToast } from '../../components/toast';
@@ -138,7 +142,12 @@ export function ThreadView() {
       const t = await compose.openTemplate(m.id, mode);
       // Answering encrypted mail: the reply starts encrypted too, quoting what the message said.
       const encrypt = !!pgpKind(m)?.startsWith('encrypted') && !!storedKey(user.id);
-      setReply({ ...t, ...(encrypt && { encrypt, html: withDecryptedQuote(t.html ?? '', m.id) }), key: Date.now(), mode });
+      const template = { ...t, ...(encrypt && { encrypt, html: withDecryptedQuote(t.html ?? '', m.id) }) };
+      if (window.matchMedia(PHONE_COMPOSE).matches) {
+        compose.open(template);
+        return;
+      }
+      setReply({ ...template, key: Date.now(), mode });
       setTimeout(() => document.getElementById('wren-reply')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
     } catch (err) {
       toast({ message: (err as Error).message, tone: 'error' });
@@ -339,6 +348,9 @@ export function ThreadView() {
             { label: important ? 'Mark as not important' : 'Mark as important', icon: <Flag className="size-4" />, onClick: () => void run([threadId], { type: important ? 'unimportant' : 'important' }) },
             { label: starred ? 'Remove star' : 'Add star', icon: <Star className="size-4" />, onClick: () => void run([threadId], { type: starred ? 'unstar' : 'star' }, { quiet: true }) },
             { divider: true },
+            t.pinned
+              ? { label: 'Unpin from inbox', icon: <PinOff className="size-4" />, onClick: () => void run([threadId], { type: 'unpin' }) }
+              : { label: 'Pin to top of inbox', icon: <Pin className="size-4" />, onClick: () => void run([threadId], { type: 'pin' }) },
             t.muted
               ? { label: 'Unmute', icon: <BellRing className="size-4" />, onClick: () => void run([threadId], { type: 'unmute' }) }
               : { label: 'Mute', icon: <BellOff className="size-4" />, onClick: () => void act({ type: 'mute' }) },
@@ -389,12 +401,15 @@ export function ThreadView() {
                     </button>
                   </span>
                 ))}
+              {t.pinned && <Pin className="ml-2 inline-block size-4 fill-current text-accent-ink" aria-label="Pinned" />}
               {inInbox && <span className="ml-2 inline-flex translate-y-[-3px] rounded bg-panel3 px-1.5 align-middle text-xs text-muted">Inbox</span>}
             </h1>
             <IconButton label="Print" onClick={() => window.print()} className="no-print max-sm:hidden">
               <Printer className="size-[18px]" />
             </IconButton>
           </div>
+
+          {mailbox.current && <TeamPanel key={`${mailbox.current.id}/${threadId}`} box={mailbox.current.id} thread={threadId} />}
 
           {(t.muted || t.followUpAt || t.nudged) && (
             <div className="no-print mb-3 space-y-2 pl-14 max-sm:pl-0">
@@ -871,16 +886,22 @@ function MessageCard({
             <span className="min-w-0 flex-1">
               <b>Not delivered.</b> {m.lastError}
             </span>
-            <Button
-              size="sm"
-              onClick={async () => {
-                await api.post(`/api/mail/messages/${m.id}/retry`);
-                invalidate();
-                toast('Retrying delivery…');
-              }}
-            >
-              Retry
-            </Button>
+            {canAnswer && (
+              <Button
+                size="sm"
+                onClick={async () => {
+                  try {
+                    await api.post(`/api/mail/messages/${m.id}/retry`);
+                    invalidate();
+                    toast('Retrying delivery…');
+                  } catch (err) {
+                    toast({ message: (err as Error).message, tone: 'error' });
+                  }
+                }}
+              >
+                Retry
+              </Button>
+            )}
           </div>
         )}
         {m.direction === 'out' && (m.status === 'queued' || m.status === 'sending') && (
@@ -890,6 +911,7 @@ function MessageCard({
               {scheduled ? (
                 <>
                   Scheduled to send <b>{longDate(m.sendAt!)}</b>
+                  {m.recurrence && <span> · Repeats {m.recurrence}</span>}
                 </>
               ) : m.lastError ? (
                 <>Delivery is being retried. {m.lastError}</>
@@ -897,7 +919,7 @@ function MessageCard({
                 'Sending…'
               )}
             </span>
-            {m.status === 'queued' && (
+            {canAnswer && m.status === 'queued' && (
               <Button
                 size="sm"
                 onClick={async () => {
@@ -910,7 +932,7 @@ function MessageCard({
                   }
                 }}
               >
-                {scheduled ? 'Cancel send' : 'Cancel'}
+                {m.recurrence ? 'Stop all repeats' : scheduled ? 'Cancel send' : 'Cancel'}
               </Button>
             )}
           </div>

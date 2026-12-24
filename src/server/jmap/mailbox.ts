@@ -68,8 +68,9 @@ export function listMailboxes(userId: number): Record<string, unknown>[] {
     ...counts(folderCounts.get(f.id)),
     myRights: rights(false),
     isSubscribed: true,
+    color: null,
   }));
-  for (const l of all<{ id: number; name: string; position: number; created_at: number }>('SELECT id, name, position, created_at FROM labels WHERE user_id = ? ORDER BY position, name COLLATE NOCASE', [userId])) {
+  for (const l of all<{ id: number; name: string; position: number; created_at: number; color: string }>('SELECT id, name, position, created_at, color FROM labels WHERE user_id = ? ORDER BY position, name COLLATE NOCASE', [userId])) {
     out.push({
       id: labelMailboxId(l),
       name: l.name,
@@ -79,6 +80,7 @@ export function listMailboxes(userId: number): Record<string, unknown>[] {
       ...counts(labelCounts.get(l.id)),
       myRights: rights(true),
       isSubscribed: true,
+      color: l.color,
     });
   }
   return out;
@@ -93,7 +95,9 @@ export function labelFor(userId: number, id: unknown): { id: number; name: strin
 
 method('Mailbox/get', CAP.mail, (args, ctx) => {
   const ids = getIds(args, ctx, true);
-  const props = getProperties(args, PROPS);
+  // A label's colour is Wren's (CAP.wren); folders have none.
+  const wren = ctx.using.has(CAP.wren);
+  const props = getProperties(args, wren ? [...PROPS, 'color'] : PROPS, wren ? [...PROPS, 'color'] : PROPS);
   const state = currentState(ctx.user.id);
   const boxes = listMailboxes(ctx.user.id);
   const byId = new Map(boxes.map((b) => [b.id as string, b]));
@@ -172,10 +176,16 @@ function validName(name: unknown): string {
   return n;
 }
 
-function checkFixed(obj: Record<string, unknown>) {
+/** A label colour: #rrggbb, only with CAP.wren. */
+function validColor(v: unknown): string {
+  if (typeof v !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(v)) throw new SetError('invalidProperties', 'color is #rrggbb', { properties: ['color'] });
+  return v.toLowerCase();
+}
+
+function checkFixed(obj: Record<string, unknown>, wren: boolean) {
   if (obj.parentId !== undefined && obj.parentId !== null) throw new SetError('invalidProperties', 'Mailboxes can’t be nested here', { properties: ['parentId'] });
   if (obj.role !== undefined && obj.role !== null) throw new SetError('invalidProperties', 'Only the built-in mailboxes have roles', { properties: ['role'] });
-  const known = new Set(['name', 'parentId', 'role', 'sortOrder', 'isSubscribed']);
+  const known = new Set(['name', 'parentId', 'role', 'sortOrder', 'isSubscribed', ...(wren ? ['color'] : [])]);
   const bad = Object.keys(obj).filter((k) => !known.has(k));
   if (bad.length) throw new SetError('invalidProperties', `Can’t set ${bad.join(', ')}`, { properties: bad });
 }
@@ -186,6 +196,7 @@ method('Mailbox/set', CAP.mail, (args, ctx: JmapContext) => {
   checkSetSize(args);
   const userId = ctx.user.id;
   checkState(userId, args.ifInState);
+  const wren = ctx.using.has(CAP.wren);
   const oldState = currentState(userId);
   const created: Record<string, unknown> = {};
   const updated: Record<string, null> = {};
@@ -197,15 +208,16 @@ method('Mailbox/set', CAP.mail, (args, ctx: JmapContext) => {
   for (const [cid, obj] of Object.entries<Record<string, unknown>>(args.create ?? {})) {
     try {
       if (!isObject(obj)) throw new SetError('invalidProperties', 'Not an object');
-      checkFixed(obj);
+      checkFixed(obj, wren);
       const name = validName(obj.name);
+      const color = obj.color === undefined ? LABEL_COLOR : validColor(obj.color);
       if (get('SELECT 1 FROM labels WHERE user_id = ? AND lower(name) = lower(?)', [userId, name])) throw new SetError('alreadyExists', 'A mailbox with that name exists');
       const position = typeof obj.sortOrder === 'number' ? Math.max(0, Math.floor(obj.sortOrder) - 10) : 0;
       const ts = now();
-      const id = insert('INSERT INTO labels (user_id, name, color, position, created_at) VALUES (?, ?, ?, ?, ?)', [userId, name, LABEL_COLOR, position, ts]);
+      const id = insert('INSERT INTO labels (user_id, name, color, position, created_at) VALUES (?, ?, ?, ?, ?)', [userId, name, color, position, ts]);
       const mailboxId = labelMailboxId({ id, created_at: ts });
       ctx.createdIds.set(cid, mailboxId);
-      created[cid] = { id: mailboxId, role: null, sortOrder: 10 + position, totalEmails: 0, unreadEmails: 0, totalThreads: 0, unreadThreads: 0, myRights: rights(true), isSubscribed: true };
+      created[cid] = { id: mailboxId, role: null, sortOrder: 10 + position, totalEmails: 0, unreadEmails: 0, totalThreads: 0, unreadThreads: 0, myRights: rights(true), isSubscribed: true, ...(wren ? { color } : {}) };
     } catch (err) {
       notCreated[cid] = asSetError(err);
     }
@@ -217,7 +229,7 @@ method('Mailbox/set', CAP.mail, (args, ctx: JmapContext) => {
       if (FOLDER_MAILBOXES.some((f) => f.id === id)) {
         // A client may write back what it read; anything else is a change to a built-in mailbox.
         const box = FOLDER_MAILBOXES.find((f) => f.id === id)!;
-        const same = Object.entries(patch ?? {}).every(([k, v]) => (k === 'isSubscribed' && v === true) || (k === 'name' && v === box.name) || (k === 'sortOrder' && v === box.sortOrder));
+        const same = Object.entries(patch ?? {}).every(([k, v]) => (k === 'isSubscribed' && v === true) || (k === 'name' && v === box.name) || (k === 'sortOrder' && v === box.sortOrder) || (wren && k === 'color' && v === null));
         if (!same) throw new SetError('forbidden', 'Built-in mailboxes can’t be changed');
         updated[id] = null;
         continue;
@@ -225,12 +237,14 @@ method('Mailbox/set', CAP.mail, (args, ctx: JmapContext) => {
       const label = labelFor(userId, id);
       if (!label) throw new SetError('notFound', 'No such mailbox');
       if (!isObject(patch)) throw new SetError('invalidPatch', 'Not an object');
-      checkFixed(patch);
+      checkFixed(patch, wren);
+      const color = patch.color === undefined ? null : validColor(patch.color);
       if (patch.name !== undefined) {
         const name = validName(patch.name);
         if (get('SELECT 1 FROM labels WHERE user_id = ? AND lower(name) = lower(?) AND id <> ?', [userId, name, label.id])) throw new SetError('alreadyExists', 'A mailbox with that name exists');
         run('UPDATE labels SET name = ? WHERE id = ?', [name, label.id]);
       }
+      if (color) run('UPDATE labels SET color = ? WHERE id = ?', [color, label.id]);
       if (typeof patch.sortOrder === 'number') run('UPDATE labels SET position = ? WHERE id = ?', [Math.max(0, Math.floor(patch.sortOrder) - 10), label.id]);
       updated[id] = null;
     } catch (err) {

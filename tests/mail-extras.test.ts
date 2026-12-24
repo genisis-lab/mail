@@ -39,6 +39,11 @@ describe('image proxy', () => {
     expect(remoteImages(html).sort()).toEqual(['https://images.shopcdn.com/a.png?x=1&y=2', 'https://images.shopcdn.com/bg.jpg', 'https://images.shopcdn.com/c.gif']);
   });
 
+  it('signs responsive and poster images for the Mac reader', () => {
+    const html = '<video poster="//cdn.test/preview.jpg"><source srcset="cid:one 1x, //cdn.test/two 2x, https://cdn.test/large,a.png 3x">';
+    expect(remoteImages(html).sort()).toEqual(['https://cdn.test/large,a.png', 'https://cdn.test/preview.jpg', 'https://cdn.test/two']);
+  });
+
   it('passes on a picture Wren signed, with headers that keep it inert', async () => {
     const res = await serveImage(req('https://images.shopcdn.com/a.png'), key, { fetch: upstream(png, { 'Content-Type': 'image/png' }) as typeof fetch });
     expect(res.status).toBe(200);

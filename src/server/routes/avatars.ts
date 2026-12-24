@@ -7,33 +7,31 @@ import { sha256 } from '../lib/crypto.js';
 /** Pictures for the people in your mail; see services/avatars.ts. */
 export const avatarRoutes = new Hono<AppEnv>();
 
-avatarRoutes.get('/:address', async (c) => {
-  c.header('Vary', 'Cookie, X-Wren-Account');
-  const user = c.get('user');
-  const found = await pictureFor(c.req.param('address'), {
-    lookups: getPrefs(user.id).senderPictures,
+/** The picture for an address as a response (or 404), for the web route and the apps' /jmap/avatar. */
+export async function avatarResponse(userId: number, address: string, ifNoneMatch: string | undefined, vary: string): Promise<Response> {
+  const found = await pictureFor(address, {
+    lookups: getPrefs(userId).senderPictures,
     // New lookups make the server call out: plenty for real mail, not for trawling addresses.
     allowLookup: () => {
       try {
-        rateLimit(`avatars:${user.id}`, 600, 3_600_000);
+        rateLimit(`avatars:${userId}`, 600, 3_600_000);
         return true;
       } catch {
         return false;
       }
     },
   });
-  c.header('X-Content-Type-Options', 'nosniff');
-  if (!found) {
-    c.header('Cache-Control', 'private, max-age=60');
-    return c.body(null, 404);
-  }
-  c.header('Content-Type', found.picture.type);
+  const headers: Record<string, string> = { Vary: vary, 'X-Content-Type-Options': 'nosniff' };
+  if (!found) return new Response(null, { status: 404, headers: { ...headers, 'Cache-Control': 'private, max-age=60' } });
   // People here can change theirs; a looked-up picture was already checked within the week.
-  c.header('Cache-Control', `private, max-age=${found.local ? 300 : 86_400}, must-revalidate`);
+  headers['Cache-Control'] = `private, max-age=${found.local ? 300 : 86_400}, must-revalidate`;
   const etag = `"${sha256(found.picture.data)}"`;
-  c.header('ETag', etag);
+  headers.ETag = etag;
   // A brand logo is an SVG from the sender's server: opened on its own it must not run anything.
-  c.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
-  if (c.req.header('if-none-match') === etag) return c.body(null, 304);
-  return c.body(new Uint8Array(found.picture.data));
-});
+  headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+  if (ifNoneMatch === etag) return new Response(null, { status: 304, headers });
+  headers['Content-Type'] = found.picture.type;
+  return new Response(new Uint8Array(found.picture.data), { headers });
+}
+
+avatarRoutes.get('/:address', (c) => avatarResponse(c.get('user').id, c.req.param('address'), c.req.header('if-none-match'), 'Cookie, X-Wren-Account'));

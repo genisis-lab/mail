@@ -79,6 +79,7 @@ export function QueuePage() {
               </td>
               <td className="max-w-64">
                 <p className="truncate font-medium">{o.subject || '(no subject)'}</p>
+                {o.cancelled_by && <p className="text-xs text-muted">{o.cancelled_by === 'sender' ? 'Withdrawn by sender' : 'Cancelled by administrator'}</p>}
                 {o.last_error && <p className="mt-0.5 line-clamp-2 text-xs text-danger">{o.last_error}</p>}
                 {o.provider_name && <p className="text-xs text-muted">via {o.provider_name}</p>}
               </td>
@@ -92,7 +93,7 @@ export function QueuePage() {
               </td>
               <td className="text-xs whitespace-nowrap text-muted">{relativeTime(o.updated_at)}</td>
               <td className="text-right whitespace-nowrap">
-                {(o.status === 'failed' || o.status === 'cancelled') && (
+                {o.canRetry && (
                   <Button size="sm" variant="ghost" icon={<RotateCcw className="size-3.5" />} onClick={() => void act(o.id, 'retry')}>
                     Retry
                   </Button>

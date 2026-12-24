@@ -25,7 +25,7 @@ const variants: Record<Variant, string> = {
   primary: 'bg-accent text-accent-fg hover:brightness-110 shadow-sm',
   secondary: 'bg-panel text-fg border border-line-strong hover:bg-hover',
   ghost: 'text-fg hover:bg-hover',
-  danger: 'bg-danger text-white hover:brightness-110',
+  danger: 'bg-danger text-white hover:brightness-110 dark:text-[#131314]',
   soft: 'bg-accent-soft text-accent-ink hover:bg-accent-soft hover:brightness-95',
 };
 
@@ -136,7 +136,7 @@ export function Switch({
         onClick={() => onChange(!checked)}
         className={cx('relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition-colors', checked ? 'bg-accent' : 'bg-line-strong')}
       >
-        <span className={cx('absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow transition-transform', checked && 'translate-x-4')} />
+        <span className={cx('absolute top-0.5 left-0.5 size-4 rounded-full bg-white shadow transition-transform', checked && 'translate-x-4 dark:bg-accent-fg')} />
       </button>
       {(label || description) && (
         <span className="min-w-0">
@@ -350,15 +350,31 @@ export function Menu({
   const viaKeyboard = useRef(false);
 
   useLayoutEffect(() => {
-    if (!open || !anchor.current) return;
-    const r = anchor.current.getBoundingClientRect();
-    const pw = panel.current?.offsetWidth ?? 224;
-    const ph = panel.current?.offsetHeight ?? 200;
-    let left = align === 'right' ? r.right - pw : r.left;
-    left = Math.max(8, Math.min(left, window.innerWidth - pw - 8));
-    let top = r.bottom + 4;
-    if (top + ph > window.innerHeight - 8) top = Math.max(8, r.top - ph - 4);
-    setPos({ top, left });
+    const trigger = anchor.current;
+    const menu = panel.current;
+    if (!open || !trigger || !menu) return;
+    const viewport = window.visualViewport;
+    const place = () => {
+      const x = viewport?.offsetLeft ?? 0;
+      const y = viewport?.offsetTop ?? 0;
+      const width = viewport?.width ?? window.innerWidth;
+      const height = viewport?.height ?? window.innerHeight;
+      menu.style.maxHeight = `min(70vh, ${Math.max(0, height - 16)}px)`;
+      const r = trigger.getBoundingClientRect();
+      const preferredLeft = align === 'right' ? r.right - menu.offsetWidth : r.left;
+      const left = Math.max(x + 8, Math.min(preferredLeft, x + width - menu.offsetWidth - 8));
+      const top = r.bottom + 4 + menu.offsetHeight <= y + height - 8
+        ? r.bottom + 4
+        : Math.max(y + 8, r.top - menu.offsetHeight - 4);
+      setPos({ top, left });
+    };
+    place();
+    viewport?.addEventListener('resize', place);
+    viewport?.addEventListener('scroll', place);
+    return () => {
+      viewport?.removeEventListener('resize', place);
+      viewport?.removeEventListener('scroll', place);
+    };
   }, [open, align]);
 
   useEffect(() => {

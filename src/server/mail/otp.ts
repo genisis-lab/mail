@@ -1,52 +1,34 @@
 /**
- * One-time codes in incoming mail ("980708 is your Whop sign-in code"), so the
- * inbox, the message and the notification can offer a one-tap copy.
- *
- * It looks for a 4–8 digit code (or two groups like "123 456" / "123-456")
- * next to a word that says it's a code. Years, prices, phone numbers and
- * order numbers without such a word are left alone.
+ * One-time codes offered for copying. A security alert, order confirmation or
+ * verification link can contain plenty of numbers without containing a code.
+ * Require a label or instruction that actually refers to the number.
  */
-
-const KEYWORDS =
-  /\b(codes?|passcodes?|pass codes?|otp|one[- ]time|verification|verify|confirmation|security|sign[- ]?in|log[- ]?in|2fa|two[- ]factor|authenticat\w*|pin|token|código|code de|bestätigungscode)\b/i;
-const CODE = /(?<![\w.,$£€-])(\d{3}[ -]\d{3}|\d{4,8})(?![\w%]|[.,]\d)/g;
-// Colon-separated address groups are not codes, even in a sign-in email.
-// Include compressed IPv6, IPv4 suffixes and zone IDs. Requiring two colons
-// preserves labels such as "Code:4821". IPv4 is excluded by CODE's dot boundaries.
+const CODE = /(?<![\w.,$£€+/#-])(\d{3}[ -]\d{3}|\d{4,8})(?![\w%/]|[.,:-]\d|\s*-\s*\d)/g;
+// Keep "Code:4821", but exclude groups of IPv6 addresses, including compressed ones.
 const IPV6 = /(?<![\w:])(?:[a-f\d]{0,4}:){2,}[a-f\d:.]*(?:%[\w.-]+)?/gi;
 
-function withoutIpAddresses(text: string): string {
-  // Keep distances intact for the nearby-keyword check below.
-  return text.replace(IPV6, (address) => ' '.repeat(address.length));
-}
+const LABEL = /\b(?:(?:verification|security|confirmation|one[- ]time|sign[- ]?in|log[- ]?in|2fa|two[- ]factor|authentication|access|reset|your|this)[ -]code|pass[- ]?code|one[- ]time password|otp|pin|bestätigungscode|código(?: de verificación)?|code de vérification)\b/i;
+const BEFORE = new RegExp('(?:' + LABEL.source + '|(?:^|\\n)\\s*code\\b)(?:\\s+is)?[\\s:–—-]*$', 'i');
+const AFTER = new RegExp('^\\s+is\\s+(?:your\\s+)?(?:[\\w.-]+ ){0,2}' + LABEL.source, 'i');
+const ACTION = /^\s+to\s+(?:verify|sign[- ]?in|log[- ]?in|authenticate|reset your password)\b/i;
 
-/** `before`: the text just before the number. */
-function plausible(code: string, before: string): boolean {
-  const digits = code.replace(/\D/g, '');
-  if (digits.length < 4 || digits.length > 8) return false;
-  // A 4-digit year ("© 2026", "the 2026 conference") is only a code right after "code" or "PIN".
-  if (digits.length === 4 && /^(19|20)\d\d$/.test(digits) && !/\b(code|pin|passcode)\b\W{0,12}$/i.test(before)) return false;
-  return true;
-}
-
-/** The code, digits only ("980708"), or null. */
+/** The first 4–8 digit code, subject first, with grouping removed. */
 export function findOneTimeCode(subject: string, text: string | null): string | null {
-  subject = withoutIpAddresses(subject);
-  // The subject first: "980708 is your Whop sign-in code", "Your code: 4821".
-  if (KEYWORDS.test(subject)) {
-    for (const m of subject.matchAll(CODE)) if (plausible(m[1], subject.slice(0, m.index))) return m[1].replace(/\D/g, '');
-  }
-  const body = withoutIpAddresses((text ?? '').slice(0, 3000));
-  if (!KEYWORDS.test(subject) && !KEYWORDS.test(body)) return null;
-  // In the body, prefer a code that sits near one of the words (within a short window)…
-  for (const m of body.matchAll(CODE)) {
-    const at = m.index ?? 0;
-    const near = body.slice(Math.max(0, at - 90), at + m[0].length + 60);
-    if (KEYWORDS.test(near) && plausible(m[1], body.slice(Math.max(0, at - 40), at))) return m[1].replace(/\D/g, '');
-  }
-  // …or, when the subject already says it's a code ("Your verification code"), the first one.
-  if (KEYWORDS.test(subject)) {
-    for (const m of body.matchAll(CODE)) if (plausible(m[1], body.slice(Math.max(0, (m.index ?? 0) - 40), m.index))) return m[1].replace(/\D/g, '');
+  const expectsCode = LABEL.test(subject);
+  for (const part of [subject, (text ?? '').slice(0, 3000)]) {
+    const source = part.replace(IPV6, '[address]').replace(/^>.*$/gm, '');
+    for (const m of source.matchAll(CODE)) {
+      const before = source.slice(Math.max(0, m.index - 100), m.index);
+      const after = source.slice(m.index + m[0].length, m.index + m[0].length + 100);
+      const digits = m[1].replace(/\D/g, '');
+      // A year is only credible immediately after a code label.
+      if (BEFORE.test(before)) return digits;
+      if (/^(19|20)\d\d$/.test(digits)) continue;
+      if (AFTER.test(after)) return digits;
+      if (/\b(?:enter|use|type)\s+$/i.test(before) && (expectsCode || ACTION.test(after))) return digits;
+      // Some templates put the code on a line by itself and the label in the subject.
+      if (expectsCode && /(?:^|\n)\s*$/.test(before) && /^\s*(?:$|\n)/.test(after)) return digits;
+    }
   }
   return null;
 }

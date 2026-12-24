@@ -298,6 +298,8 @@ async function deliverToUser(
   run('UPDATE messages SET parcel = ? WHERE id = ?', [parcel ? JSON.stringify(parcel) : '', id]);
   const thread = get<{ id: number; muted: number }>('SELECT t.id, t.muted FROM threads t JOIN messages m ON m.thread_id = t.id WHERE m.id = ?', [id]);
   if (thread && folder !== 'spam' && !userAddresses(userId).includes(sender)) {
+    // New customer mail reopens the conversation for the same teammate.
+    if (folder !== 'trash') run('UPDATE threads SET resolved = 0 WHERE id = ? AND resolved = 1', [thread.id]);
     // Someone replied: no "remind me if no reply" needed, and any "no reply yet" nudge is done.
     run('UPDATE threads SET follow_up_at = NULL, follow_up_since = NULL WHERE id = ? AND follow_up_at IS NOT NULL', [thread.id]);
     run('UPDATE messages SET nudged_at = NULL WHERE thread_id = ? AND nudged_at IS NOT NULL', [thread.id]);

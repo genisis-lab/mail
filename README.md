@@ -13,6 +13,14 @@ Send with Cloudflare Email Service (no API key) or Resend, and receive with Emai
 
 ## Why Wren
 
+- **Keep track of conversations.** Pin important threads, set a reminder when you
+  send a message and check Waiting for replies. Filter All Inboxes by account or unread mail.
+- **Share the work.** Assign a shared conversation, add internal notes and resolve
+  it until the next reply. Wren warns you when a teammate has already replied.
+- **Manage outgoing mail.** Review queued or failed messages in Outbox. Stop eligible
+  sends to edit them, retry failures or schedule a personal message to repeat.
+  Messages saved offline stay on the device where you wrote them.
+
 - **Custom domains, any number.** Mailboxes, aliases, distribution groups, catch-alls,
   plus-addressing (`you+tag@`), and external forwarding.
 - **Built around Cloudflare.** One Worker plus a SQLite Durable Object, R2, Email Routing
@@ -333,6 +341,11 @@ npm run dev:web     # optional: hot-reloading UI at http://localhost:5173 (API p
 npm test            # vitest: MIME, SMTP client, every provider, mail flow, passkeys, backups, HTTP API
 npm run typecheck
 ```
+
+To smoke-test setup, sign-in, the inbox, and draft persistence in Chromium, run
+`npx playwright install chromium` once and then `npm run test:browser`.
+To use an installed Chromium, set `CHROMIUM_PATH` to its executable instead.
+The test starts a local Worker on port 8791 with a disposable mailbox.
 
 In `npm run dev`, Cloudflare Email Service sends are simulated (written to `.wrangler/tmp`),
 and you can deliver a test message to the `email()` handler:

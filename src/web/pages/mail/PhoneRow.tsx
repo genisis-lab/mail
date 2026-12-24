@@ -4,7 +4,7 @@
  * avatar, or press and hold the row, to select.
  */
 import { useRef, useState } from 'react';
-import { Archive, BellOff, Check, Mail, MailOpen, Paperclip, Star, Trash2 } from 'lucide-react';
+import { Archive, Pin, BellOff, Check, Mail, MailOpen, Paperclip, Star, Trash2 } from 'lucide-react';
 import type { Label, SwipeAction, ThreadSummary, View } from '../../../shared/types';
 import type { ThreadAction } from '../../lib/actions';
 import { shortDate, relativeTime } from '../../lib/format';
@@ -70,7 +70,7 @@ export function PhoneRow({
     hold.current = null;
   };
 
-  const recipientsView = view === 'sent' || view === 'drafts' || view === 'scheduled';
+  const recipientsView = view === 'sent' || view === 'drafts' || view === 'scheduled' || view === 'waiting';
   const others = t.participants.filter((p) => !p.me);
   const lead = others[others.length - 1] ?? t.participants[t.participants.length - 1];
   const names = t.participants.length
@@ -121,7 +121,7 @@ export function PhoneRow({
         role="link"
         tabIndex={0}
         aria-label={`${t.unread ? 'Unread, ' : ''}${names}, ${t.subject || 'no subject'}, ${shortDate(t.date)}`}
-        className={cx('relative flex gap-3 px-3 py-2.5 outline-none select-none [-webkit-touch-callout:none] focus-visible:bg-hover', selected ? 'bg-sel' : t.unread ? 'bg-unread-row' : 'bg-read-row')}
+        className={cx('relative flex gap-3 px-3 py-2.5 outline-none select-none [-webkit-touch-callout:none] focus-visible:bg-hover', selected ? 'bg-sel' : t.unread ? 'bg-unread-row' : 'bg-read-row dark:text-muted')}
         style={{ transform: dx ? `translateX(${dx}px)` : undefined, transition: dragging ? 'none' : 'transform 0.2s ease-out' }}
         onClick={() => {
           if (suppressClick.current) return;
@@ -188,7 +188,8 @@ export function PhoneRow({
         </button>
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline gap-2">
-            <span className={cx('min-w-0 flex-1 truncate text-[15px]', t.unread ? 'font-bold' : 'text-fg')}>
+            <span className={cx('min-w-0 flex-1 truncate text-[15px]', t.unread ? 'font-bold' : 'text-fg dark:text-muted')}>
+              {t.unread && <span className="mr-2 mb-px hidden size-2 rounded-full bg-accent align-middle dark:inline-block" aria-hidden />}
               {recipientsView && <span className="font-normal text-muted">To: </span>}
               {names}
               {t.count > 1 && <span className="ml-1 text-xs font-normal text-muted">{t.count}</span>}
@@ -206,9 +207,12 @@ export function PhoneRow({
             {t.status === 'failed' && <span className="shrink-0 rounded bg-[color-mix(in_srgb,var(--danger)_14%,transparent)] px-1.5 text-[11px] leading-[18px] font-medium text-danger">Failed</span>}
             {t.code && <CodeChip code={t.code} />}
             {t.parcel && <ParcelChip parcel={t.parcel} />}
+            {t.pinned && <Pin className="size-3.5 shrink-0 fill-current text-accent-ink" aria-label="Pinned" />}
+            {view === 'waiting' && t.followUpAt && <span className="shrink-0 text-xs text-accent-ink">Remind {shortDate(t.followUpAt)}</span>}
+            {t.teamLabel && <span className="max-w-28 shrink-0 truncate rounded bg-accent-softer px-1.5 text-xs font-medium text-accent-ink" title={t.teamLabel}>{t.teamLabel}</span>}
             {t.nudge && <NudgeChip sentAt={t.nudge.sentAt} />}
             {t.muted && <BellOff className="size-3.5 shrink-0 text-muted" aria-label="Muted" />}
-            {t.via && view !== 'sent' && view !== 'drafts' && view !== 'scheduled' && <ViaChip address={t.via} />}
+            {t.via && !recipientsView && <ViaChip address={t.via} />}
             {rowLabels.slice(0, 2).map((l) => (
               <span key={l.id} className="max-w-24 shrink-0 truncate rounded px-1.5 text-[11px] leading-[18px] font-medium" style={{ background: `${l.color}22`, color: `color-mix(in srgb, ${l.color} 45%, var(--fg))` }}>
                 {l.name}

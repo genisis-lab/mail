@@ -1,14 +1,17 @@
 /**
- * JMAP Contacts (RFC 9610), read only: the people Wren suggests as you type.
- * Two address books: "contacts" (the ones you saved) and "recent" (people you've
- * written to, collected as you send). Contacts are edited in the web app.
+ * JMAP Contacts (RFC 9610): the people Wren suggests as you type, and your own contacts.
+ * Two address books: "contacts" (the ones you saved, which ContactCard/set changes) and
+ * "recent" (people you've written to, collected as you send; read only).
  */
-import { all } from '../db/index.js';
+import { all, get } from '../db/index.js';
+import { contactSchema, deleteContact, parseInput, saveContact, updateContact } from '../services/contacts.js';
+import { normalizeEmail } from '../lib/addr.js';
 import { sha256 } from '../lib/crypto.js';
-import { MethodError } from './errors.js';
+import { MethodError, SetError } from './errors.js';
+import { runSet } from './set.js';
 import { CAP, getIds, getProperties, isObject, LIMITS, method, pick } from './request.js';
 
-interface ContactRow {
+export interface ContactRow {
   id: number;
   email: string;
   name: string;
@@ -25,7 +28,7 @@ const BOOKS = [
 ];
 
 const ORDER = 'ORDER BY saved DESC, times_contacted DESC, last_contacted_at DESC, id';
-const cardId = (r: ContactRow) => `K${r.id}C${r.created_at}`;
+export const cardId = (r: ContactRow) => `K${r.id}C${r.created_at}`;
 
 /** A stable UUID for the card, so other systems can tell it's the same person. */
 function uid(userId: number, email: string) {
@@ -33,7 +36,7 @@ function uid(userId: number, email: string) {
   return `urn:uuid:${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-function card(userId: number, r: ContactRow): Record<string, unknown> {
+export function card(userId: number, r: ContactRow): Record<string, unknown> {
   return {
     id: cardId(r),
     '@type': 'Card',
@@ -50,11 +53,11 @@ function card(userId: number, r: ContactRow): Record<string, unknown> {
 }
 
 const CARD_PROPS = ['@type', 'version', 'uid', 'kind', 'addressBookIds', 'name', 'emails', 'phones', 'organizations', 'notes'];
-const rows = (userId: number, where = '', params: unknown[] = []) =>
+export const rows = (userId: number, where = '', params: unknown[] = []) =>
   all<ContactRow>(`SELECT id, email, name, phone, company, notes, saved, created_at FROM contacts WHERE user_id = ? ${where} ${ORDER}`, [userId, ...params]);
 
 /** No change log for contacts: the state is a hash of them, and /changes only says whether anything changed. */
-const cardState = (userId: number) => sha256(JSON.stringify(rows(userId).map((r) => [r.id, r.saved, r.email, r.name, r.phone, r.company, r.notes]))).slice(0, 16);
+export const cardState = (userId: number) => sha256(JSON.stringify(rows(userId).map((r) => [r.id, r.saved, r.email, r.name, r.phone, r.company, r.notes]))).slice(0, 16);
 const bookState = sha256(JSON.stringify(BOOKS)).slice(0, 16);
 
 function changes(args: Record<string, any>, ctx: { accountId: string }, state: string) {
@@ -130,4 +133,101 @@ method('ContactCard/query', CAP.contacts, (args, ctx) => {
 
 method('ContactCard/queryChanges', CAP.contacts, () => {
   throw new MethodError('cannotCalculateChanges', 'Run ContactCard/query again');
+});
+
+// ── Changing your own contacts ──────────────────────────────────────────────
+
+const parseCardId = (id: string) => {
+  const m = /^K(\d{1,15})C(\d{1,15})$/.exec(id);
+  return m ? { id: Number(m[1]), createdAt: Number(m[2]) } : null;
+};
+
+/** One of the person's saved cards, or the error a /set record gets. */
+function ownCard(userId: number, id: string): ContactRow {
+  const key = parseCardId(id);
+  const row = key ? rows(userId, 'AND id = ? AND created_at = ?', [key.id, key.createdAt])[0] : undefined;
+  if (!row) throw new SetError('notFound', 'No such contact');
+  if (!row.saved) throw new SetError('forbidden', 'People you’ve written to can’t be changed here. Create a card with their address to save them as a contact');
+  return row;
+}
+
+const invalid = (k: string, why: string) => new SetError('invalidProperties', why, { properties: [k] });
+const IGNORED = ['id', '@type', 'version', 'uid', 'kind'];
+const WRITABLE = ['addressBookIds', 'name', 'emails', 'phones', 'organizations', 'notes'];
+
+/** Set `value` at a patch path ("emails/e1/address") of a plain object; null removes it. */
+function setPath(target: Record<string, any>, path: string, value: unknown) {
+  const parts = path.split('/').map((t) => t.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let obj = target;
+  for (const part of parts.slice(0, -1)) {
+    if ((obj[part] === null || obj[part] === undefined) && value !== null) obj[part] = {};
+    if (!isObject(obj[part])) throw new SetError('invalidPatch', `${part} is not an object`);
+    obj = obj[part];
+  }
+  const last = parts[parts.length - 1];
+  if (value === null) delete obj[last];
+  else obj[last] = value;
+}
+
+/** The first value of a JSContact map ("emails": {"e1": {...}}), read with `field`. */
+function first(card: Record<string, any>, key: string, field: string): unknown {
+  const map = card[key];
+  if (map === null || map === undefined) return undefined;
+  if (!isObject(map)) throw invalid(key, `${key} is an object of entries`);
+  const entries = Object.values(map);
+  if (key === 'emails' && entries.length > 1) throw invalid(key, 'A contact has one email address');
+  const e = entries[0];
+  if (e === undefined) return undefined;
+  if (!isObject(e)) throw invalid(key, `Each entry of ${key} is an object`);
+  return e[field];
+}
+
+/** What the web's contact form takes, read from a card, and checked as the route checks it. */
+function contactFromCard(card: Record<string, any>) {
+  for (const k of Object.keys(card)) if (!WRITABLE.includes(k) && !IGNORED.includes(k)) throw invalid(k, `Can’t set ${k}`);
+  if (card.addressBookIds !== undefined) {
+    const ids = card.addressBookIds;
+    if (!isObject(ids) || Object.keys(ids).length !== 1 || ids.contacts !== true) throw invalid('addressBookIds', 'A contact belongs to the "contacts" address book');
+  }
+  if (card.name !== null && card.name !== undefined && !isObject(card.name)) throw invalid('name', 'name is an object with a full name');
+  const name = card.name?.full;
+  return parseInput(contactSchema, {
+    email: first(card, 'emails', 'address'),
+    name: name ?? undefined,
+    phone: first(card, 'phones', 'number') ?? undefined,
+    company: first(card, 'organizations', 'name') ?? undefined,
+    notes: first(card, 'notes', 'note') ?? undefined,
+  });
+}
+
+method('ContactCard/set', CAP.contacts, (args, ctx) => {
+  if (ctx.user.id !== ctx.actor.id) throw new MethodError('accountNotSupportedByMethod', 'Shared mailboxes have no contacts of their own here');
+  const userId = ctx.user.id;
+  /** Another card already has this address. */
+  const duplicate = (email: string, exceptId: number) => !!get('SELECT 1 FROM contacts WHERE user_id = ? AND email = ? AND id != ?', [userId, normalizeEmail(email), exceptId]);
+  return runSet(args, ctx, {
+    state: () => cardState(userId),
+    create: (patch) => {
+      const input = contactFromCard(patch);
+      // As the web's Add contact: an address you already have is updated and kept as a saved contact.
+      saveContact(userId, input);
+      const row = rows(userId, 'AND email = ?', [normalizeEmail(input.email)])[0];
+      return { id: cardId(row), object: card(userId, row) };
+    },
+    update: (id, patch) => {
+      const row = ownCard(userId, id);
+      const next = structuredClone(card(userId, row));
+      for (const [path, value] of Object.entries(patch)) {
+        if (!path.split('/')[0] || path.includes('//')) throw new SetError('invalidPatch', `Bad patch path ${path}`);
+        setPath(next, path, value);
+      }
+      const input = contactFromCard(next);
+      if (duplicate(input.email, row.id)) throw invalid('emails', 'You already have a contact with that address');
+      updateContact(userId, row.id, input);
+    },
+    destroy: (id) => {
+      const row = ownCard(userId, id);
+      deleteContact(userId, row.id);
+    },
+  });
 });

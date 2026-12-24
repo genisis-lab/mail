@@ -16,6 +16,7 @@ export type View =
   | 'snoozed'
   | 'important'
   | 'sent'
+  | 'waiting'
   | 'scheduled'
   | 'drafts'
   | 'all'
@@ -160,6 +161,11 @@ export interface Parcel {
 }
 
 export interface ThreadSummary {
+  teamLabel?: string;
+  /** The server ordering includes returned snoozes and reminders. */
+  sortDate?: number;
+  pinned?: boolean;
+  followUpAt?: number | null;
   id: number;
   subject: string;
   snippet: string;
@@ -200,6 +206,7 @@ export interface AttachmentInfo {
 }
 
 export interface MessageDetail {
+  draftFollowUpAt?: number | null;
   /** In a shared mailbox: the teammate who sent this message. */
   sentBy?: { name: string; email: string } | null;
   id: number;
@@ -223,6 +230,7 @@ export interface MessageDetail {
   isImportant: boolean;
   status: string;
   sendAt: number | null;
+  recurrence?: 'daily' | 'weekly' | 'monthly' | null;
   lastError: string | null;
   labels: number[];
   attachments: AttachmentInfo[];
@@ -287,6 +295,7 @@ export interface Subscription {
 }
 
 export interface ThreadDetail {
+  pinned?: boolean;
   id: number;
   subject: string;
   messages: MessageDetail[];

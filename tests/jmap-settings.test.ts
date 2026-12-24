@@ -95,7 +95,7 @@ describe('Preferences', () => {
   it('shows the default From and signatures', async () => {
     const [name, r] = await call('Preferences/get', { ids: null });
     expect(name).toBe('Preferences/get');
-    expect(r.list).toEqual([{ id: 'singleton', defaultFrom: '', signature: '<p>Default sig</p>', signatures: {}, signatureOnReplies: true }]);
+    expect(r.list[0]).toMatchObject({ id: 'singleton', defaultFrom: '', signature: '<p>Default sig</p>', signatures: {}, signatureOnReplies: true });
     // Settings that guard the account aren't here.
     expect(r.list[0].forwarding).toBeUndefined();
     expect(r.list[0].signInAlerts).toBeUndefined();

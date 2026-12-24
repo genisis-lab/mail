@@ -78,6 +78,24 @@ describe('several accounts in one browser', () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0].current).toBe(true);
   });
+  it('filters unread and inbox results before paging without mixing accounts', async () => {
+    for (let i = 0; i < 12; i++) await deliver('bob@wren.test', 'Orchard receipt ' + i);
+    await deliver('admin@wren.test', 'Orchard receipt for admin');
+    run("UPDATE messages SET is_read = 1 WHERE user_id = ? AND subject = 'Orchard receipt 3'", [bob]);
+    run("UPDATE messages SET folder = 'archive' WHERE user_id = ? AND subject = 'Orchard receipt 5'", [bob]);
+    const find = async (options: string, account = bob) =>
+      (await h.call('GET', '/api/mail/threads?q=Orchard&pageSize=10' + options, undefined, as(account))).body;
+    const first = await find('&unreadOnly=1');
+    const next = await find('&unreadOnly=1&page=2');
+    expect(first.total).toBe(11);
+    expect(next.threads).toHaveLength(1);
+    expect(new Set([...first.threads, ...next.threads].map(t => t.id)).size).toBe(11);
+    const inbox = await find('&inboxOnly=1&unreadOnly=1');
+    expect(inbox.total).toBe(10);
+    expect(inbox.threads.every((t: any) => t.unread && t.folders.includes('inbox'))).toBe(true);
+    expect((await find('', admin)).total).toBe(1);
+  });
+
 
   it('signing in again to an account already here replaces its session', async () => {
     const before = all('SELECT id FROM sessions WHERE user_id = ?', [bob]).length;

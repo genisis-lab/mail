@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { base32Encode, decrypt, decryptJson, encrypt, encryptJson, hashPassword, signToken, totpCode, verifyPassword, verifyToken, verifyTotp } from '../src/server/lib/crypto';
 import { signAws } from '../src/server/lib/aws';
 import { cleanMessageId, isEmail, isNoReply, matchesPattern, parseAddresses, parseReferences, stripSubaddress } from '../src/server/lib/addr';
-import { buildSearch, ftsTerm, tokenize } from '../src/server/mail/search';
+import { buildSearch, ftsTerm, parseSearch, tokenize } from '../src/server/mail/search';
 import { normalizeSubject } from '../src/server/mail/store';
 import { htmlToText, makeSnippet } from '../src/server/mail/parse';
 
@@ -111,6 +111,27 @@ describe('search parser', () => {
     expect(s.where.join(' ')).toContain('m.size > ?');
     expect(s.params).toContain(1024 * 1024);
     expect(s.params).toContain('"report"*');
+  });
+  it('reads searches with the parser Wren for Mac shares', () => {
+    const now = Date.UTC(2027, 0, 15, 8);
+    expect(parseSearch('-in:Spam category:social newer_than:7d smaller:2.5k foo:bar is:sparkly', now)).toEqual([
+      { kind: 'in', value: 'spam', negate: true, typed: '-in:Spam' },
+      { kind: 'category', value: 'updates', negate: false, typed: 'category:social' },
+      { kind: 'after', number: Date.UTC(2027, 0, 8, 8), negate: false, typed: 'newer_than:7d' },
+      { kind: 'smaller', number: 2560, negate: false, typed: 'smaller:2.5k' },
+      { kind: 'text', value: 'foo bar', negate: false, typed: 'foo:bar' },
+    ]);
+    // Gmail's month-first dates; a day that doesn't exist isn't one; never before 1970.
+    expect(parseSearch('before:11/05/2026 after:2026/02/30 newer_than:999999999y', now)).toEqual([
+      { kind: 'before', number: Date.UTC(2026, 10, 5), negate: false, typed: 'before:11/05/2026' },
+      { kind: 'after', number: 0, negate: false, typed: 'newer_than:999999999y' },
+    ]);
+    // Only the first 24 words count; text that isn't plain ASCII comes back whole.
+    expect(parseSearch('to:a '.repeat(30))).toHaveLength(24);
+    expect(parseSearch('"café 東京" -naïve')).toEqual([
+      { kind: 'text', value: 'café 東京', negate: false, typed: '"café 東京"' },
+      { kind: 'text', value: 'naïve', negate: true, typed: '-naïve' },
+    ]);
   });
   it('quotes FTS terms safely', () => {
     expect(ftsTerm('he"llo')).toBe('"he""llo"*');
