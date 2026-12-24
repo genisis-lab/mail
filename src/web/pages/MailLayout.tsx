@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -450,7 +450,7 @@ function SearchBar() {
   const [q, setQ] = useState(current);
   const [advanced, setAdvanced] = useState(false);
   const submitted = useRef<{ query: string; combined: boolean } | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     // Navigation can finish after the user starts typing the next search. Only
     // replace the input for a different navigation (e.g. Back or a saved search).
     const pending = submitted.current;
@@ -485,6 +485,7 @@ function SearchBar() {
         </IconButton>
         <input
           id="wren-search"
+          data-current-query={current}
           value={q}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => e.key === 'Escape' && (e.target as HTMLInputElement).blur()}
