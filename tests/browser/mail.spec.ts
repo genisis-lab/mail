@@ -47,7 +47,10 @@ test('set up a mailbox, sign in, and reopen an autosaved draft', async ({ page, 
       await expect(search).toHaveValue(new RegExp(token));
     }
     await expect(login).toHaveURL(/filename%3Apdf/);
+    // The browser URL can change before React Router commits its transition.
+    await expect(search).toHaveAttribute('data-current-query', /filename:pdf/);
     await login.goBack();
+    await expect(login).toHaveURL(/search\/50%25/);
     await expect(search).toHaveValue('50% off');
     await login.goForward();
     await expect(search).toHaveValue(/is:unread/);
